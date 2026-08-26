@@ -51,7 +51,9 @@ gated_delta_net_cuda(const float * q,
                                      float         scale,
                                      int64_t       state_slot_stride,
                                      int           K,
-                                     const gdn_replay_args rep) {
+                                     const gdn_replay_args rep,
+                                     const float * beta_pre,
+                                     float *       beta_sig) {
     const uint32_t h_idx    = blockIdx.x;
     const uint32_t sequence = blockIdx.y;
 
@@ -147,7 +149,18 @@ gated_delta_net_cuda(const float * q,
         const float * beta_t = beta + gb_offset;
         const float * g_t    = g    + gb_offset * (KDA ? S_v : 1);
 
-        const float beta_val = *beta_t;
+        // Apply beta's sigmoid here when beta_sig != nullptr.  The expression must stay identical
+        // to op_sigmoid in unary.cu -- that is what makes the result bit-identical.
+        float beta_val;
+        if (beta_sig != nullptr) {
+            beta_val = 1.0f / (1.0f + expf(-beta_pre[gb_offset]));
+            // Also write the folded SIGMOID node's dst; exactly one thread writes each element.
+            if (lane == 0 && threadIdx.y == 0 && blockIdx.z == 0) {
+                beta_sig[gb_offset] = beta_val;
+            }
+        } else {
+            beta_val = *beta_t;
+        }
 
         // Cache k and q in registers
         float k_reg[rows_per_lane];
@@ -283,7 +296,8 @@ static void launch_gated_delta_net(
         int64_t sv1,   int64_t sv2, int64_t sv3,
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
-        float scale, int64_t state_slot_stride, int K, const gdn_replay_args & rep, cudaStream_t stream) {
+        float scale, int64_t state_slot_stride, int K, const gdn_replay_args & rep,
+        const float * beta_pre_d, float * beta_sig_d, cudaStream_t stream) {
     //TODO: Add chunked kernel for even faster pre-fill
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     // four columns per warp (see the kernel); shrink the CTA when the wider CTA would leave
@@ -307,26 +321,30 @@ static void launch_gated_delta_net(
             ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep,
+                beta_pre_d, beta_sig_d);
             break;
         case 32:
             ggml_cuda_kernel_launch(gated_delta_net_cuda<32, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep,
+                beta_pre_d, beta_sig_d);
             break;
         case 64: {
             ggml_cuda_kernel_launch(gated_delta_net_cuda<64, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep,
+                beta_pre_d, beta_sig_d);
             break;
         }
         case 128: {
             ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep,
+                beta_pre_d, beta_sig_d);
             break;
         }
         default:
@@ -373,7 +391,8 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
 }
 
 static void ggml_cuda_op_gated_delta_net_impl(
-        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
+        bool fuse_beta_sigmoid = false) {
     ggml_tensor * src_q     = dst->src[0];
     ggml_tensor * src_k     = dst->src[1];
     ggml_tensor * src_v     = dst->src[2];
@@ -434,6 +453,20 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
     const float scale = 1.0f / sqrtf((float) S_v);
 
+    // When beta's sigmoid is folded in, src_beta (the SIGMOID node's dst) has not been written
+    // yet, so read from its input and write the result to src_beta as well.
+    const float * beta_pre_d = nullptr;
+    float *       beta_sig_d = nullptr;
+    if (fuse_beta_sigmoid) {
+        GGML_ASSERT(src_beta->src[0] != nullptr);
+        GGML_ASSERT(ggml_are_same_shape(src_beta, src_beta->src[0]));
+        GGML_ASSERT(ggml_are_same_stride(src_beta, src_beta->src[0]));
+        GGML_ASSERT(ggml_is_contiguous(src_beta->src[0]));
+        beta_pre_d = (const float *) src_beta->src[0]->data;
+        beta_sig_d = (float *) src_beta->data;
+        GGML_ASSERT(beta_pre_d != nullptr && beta_sig_d != nullptr);
+    }
+
     cudaStream_t stream = ctx.stream();
 
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
@@ -483,16 +516,19 @@ static void ggml_cuda_op_gated_delta_net_impl(
 #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP) \
     launch_gated_delta_net<KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
         S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
-        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, stream)
+        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, beta_pre_d, beta_sig_d, stream)
 #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
 
-    if (!src_pend) {
+    // the MMA kernel does not know the folded sigmoid: with it, src_beta is not written yet
+    const bool use_mma = !fuse_beta_sigmoid;
+
+    if (!src_pend && use_mma) {
         ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
         args.state_out = state_d;
         if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
             return;
         }
-    } else if (!rep.keep && rep.st[0] == nullptr) {
+    } else if (use_mma && !rep.keep && rep.st[0] == nullptr) {
         // the chunked kernels (not KDA) do not replay: replay the pending tokens into the state output, then
         // run the new tokens from there in place (each thread reads and writes the same state elements)
         ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
@@ -536,4 +572,10 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 void ggml_cuda_op_gated_delta_net_fused_cache(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache) {
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache);
+}
+
+void ggml_cuda_op_gated_delta_net_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                        const ggml_cuda_gated_delta_net_fused_cache * cache,
+                                        bool fuse_beta_sigmoid) {
+    ggml_cuda_op_gated_delta_net_impl(ctx, dst, cache, fuse_beta_sigmoid);
 }
