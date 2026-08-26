@@ -703,7 +703,22 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     if (model.d2t) {
         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
     }
-    cur = build_lora_mm(head_w, cur);
+
+    // see the same block in qwen35.cpp: the draft is always verified against the target, so a
+    // reduced-vocabulary head trades acceptance for the largest single read in a draft forward
+    // a GGUF with its own d2t draft vocabulary uses that trim instead
+    if (!model.d2t && model.draft_head && head_w == model.output && get_weight_scale(head_w) == nullptr && get_input_scale(head_w) == nullptr && cur->ne[1] == 1 &&
+            (loras == nullptr || loras->empty())) {
+        const int64_t n_vocab = model.output->ne[1];
+
+        cur = ggml_mul_mat(ctx0, model.draft_head, cur);                            // [n_sub, 1]
+        cur = ggml_concat(ctx0, cur, model.draft_ninf, 0);                          // [n_sub + 1, 1]
+        cur = ggml_reshape_2d(ctx0, cur, 1, model.n_draft_vocab + 1);
+        cur = ggml_get_rows(ctx0, cur, model.draft_map);                            // [1, n_vocab]
+        cur = ggml_reshape_2d(ctx0, cur, n_vocab, 1);
+    } else {
+        cur = build_lora_mm(head_w, cur);
+    }
     cb(cur, "result_output", -1);
 
     if (model.d2t) {
