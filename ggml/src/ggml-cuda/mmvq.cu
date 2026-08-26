@@ -1715,14 +1715,65 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     // [TAG_CONVERT_SCRATCH] the producer of src1 may have written the q8_1 rows already
     const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+    ggml_cuda_pool_alloc<char> src1_q8_1_scoped(ctx.pool());
     if (src1_q8_1_d == nullptr) {
-        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+        const size_t  q8_1_size = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
-        src1_q8_1_d = src1_q8_1.get();
+
+        // The key includes src1->data, not just the tensor pointer: ggml_cuda_mul_mat_id's
+        // sorted-gather path declares its ggml_tensor inside the per-expert loop, so every expert
+        // reuses the same stack address while data advances.  Without the data check, two experts
+        // with the same token count key-match and the second silently reuses the first one's
+        // activations.
+        //
+        // The gate and up matmuls of an FFN share src1, and quantize_row_q8_1_cuda
+        // does not depend on src0, so the second quantization is bit-for-bit the first one.  Reuse it
+        // when the stream matches too -- a buffer written on another stream would need an event.
+        // The cache buffer is shared, so it may only be written on the stream that owns it for
+        // this graph.  When a second stream runs concurrently, fall back to upstream's per-call
+        // pool allocation, which is scoped and therefore leaves the pool's LIFO order intact.
+        const bool cacheable = ctx.q8_1_cache_stream == nullptr || ctx.q8_1_cache_stream == stream;
+
+        const bool hit = cacheable &&
+                         ctx.q8_1_cache_mem != nullptr &&
+                         ctx.q8_1_cache_src1   == src1 &&
+                         ctx.q8_1_cache_data   == src1->data &&
+                         ctx.q8_1_cache_stream == stream &&
+                         ctx.q8_1_cache_size   == q8_1_size &&
+                         ctx.q8_1_cache_s[0]   == ne10_padded &&
+                         ctx.q8_1_cache_s[1]   == s11 &&
+                         ctx.q8_1_cache_s[2]   == s12 &&
+                         ctx.q8_1_cache_s[3]   == s13;
+
+        if (hit) {
+            src1_q8_1_d = ctx.q8_1_cache_mem;
+        } else if (!cacheable) {
+            char * src1_q8_1 = src1_q8_1_scoped.alloc(q8_1_size);
+
+            quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+            src1_q8_1_d = src1_q8_1;
+        } else {
+            if (q8_1_size > ctx.q8_1_cache_cap) {
+                ctx.q8_1_cache_free();
+                ggml_cuda_set_device(ctx.device);
+                CUDA_CHECK(cudaMalloc((void **) &ctx.q8_1_cache_mem, q8_1_size));
+                ctx.q8_1_cache_cap = q8_1_size;
+            }
+
+            quantize_row_q8_1_cuda(src1->data, src1->type, ctx.q8_1_cache_mem, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+            src1_q8_1_d = ctx.q8_1_cache_mem;
+
+            ctx.q8_1_cache_src1   = src1;
+            ctx.q8_1_cache_data   = src1->data;
+            ctx.q8_1_cache_stream = stream;
+            ctx.q8_1_cache_size   = q8_1_size;
+            ctx.q8_1_cache_s[0]   = ne10_padded;
+            ctx.q8_1_cache_s[1]   = s11;
+            ctx.q8_1_cache_s[2]   = s12;
+            ctx.q8_1_cache_s[3]   = s13;
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
