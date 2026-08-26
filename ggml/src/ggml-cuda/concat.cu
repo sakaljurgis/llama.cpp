@@ -229,8 +229,107 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     }
 }
 
+// CONCAT along dim 0 recovers the indices per element, which becomes the bottleneck for shapes
+// with short rows and many of them -- delta-net's conv state is ne0 = 4..8 with ne1 = 8192, and
+// measures 51 GB/s on a P100, 8% of the 606 GB/s ceiling.
+// One thread per row reduces the indexing to a single multiply per row, and when the dst row is
+// exactly 16 B it can be written with one vector store.  Element order and the number of reads
+// and writes are unchanged, so the output is bit-identical.
+// Where output element c is read from: src0's row when c < ne00, otherwise src1's row.
+// The address is selected first and read once, so the side not selected is never dereferenced.
+#define CUDA_CONCAT_ROWS_SRC(c) ((c) < ne00 ? (x + (int64_t) (c)*nb00) : (y + (int64_t) ((c) - ne00)*nb10))
+
+static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
+    concat_rows_vec16(const char * __restrict__ src0,
+                      const char * __restrict__ src1,
+                            char * __restrict__ dst,
+                      const int     ne00,
+                      const int     nrows,
+                      const int64_t nb00, const int64_t nb01,
+                      const int64_t nb10, const int64_t nb11,
+                      const int64_t nb1) {
+    ggml_cuda_pdl_lc();
+
+    const int row = blockIdx.x*blockDim.x + threadIdx.x;
+    if (row >= nrows) {
+        return;
+    }
+
+    const char * x = src0 + (int64_t) row*nb01;
+    const char * y = src1 + (int64_t) row*nb11;
+    char *       d = dst  + (int64_t) row*nb1;
+
+    ggml_cuda_pdl_sync();
+
+    // the dst row is four 4-byte values, exactly 16 B: one store
+    int4 v;
+    v.x = *(const int *) CUDA_CONCAT_ROWS_SRC(0);
+    v.y = *(const int *) CUDA_CONCAT_ROWS_SRC(1);
+    v.z = *(const int *) CUDA_CONCAT_ROWS_SRC(2);
+    v.w = *(const int *) CUDA_CONCAT_ROWS_SRC(3);
+    *(int4 *) d = v;
+}
+
+// Is the dst row exactly 16 B, i.e. can one thread write it with a single vector store?
+static bool concat_rows_vec16_ok(const ggml_tensor * dst) {
+    const size_t ts = ggml_type_size(dst->type);
+    return dst->ne[0]*ts == 16 && (size_t) dst->nb[0] == ts &&
+           dst->nb[1] % 16 == 0 && ((uintptr_t) dst->data) % 16 == 0;
+}
+
+// Launch the per-row path and return true if it applies.  One thread per row only wins when the dst row is
+// exactly 16 B: for longer rows neighbouring threads write 20-32 B apart, coalescing breaks down, and it ties
+// or slightly loses against the one-thread-per-element path whose dst is fully contiguous.
+static bool concat_rows_cuda(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
+                             int dim, cudaStream_t stream) {
+    static const bool disable = getenv("GGML_CUDA_DISABLE_CONCAT_ROWS") != nullptr &&
+                                std::atoi(getenv("GGML_CUDA_DISABLE_CONCAT_ROWS"));
+    if (disable || dim != 0 || ggml_is_quantized(src0->type) || ggml_type_size(dst->type) != 4 || !concat_rows_vec16_ok(dst)) {
+        return false;
+    }
+
+    const int64_t ne00 = src0->ne[0];
+    if (ne00 < 1 || ne00 >= dst->ne[0]) {
+        return false;
+    }
+
+    // (i1, i2, i3) must collapse to a row index in equal steps of nb1.  Length-1 dimensions are
+    // exempt from the stride test: ggml_transpose does not swap nb[2] / nb[3], so testing them
+    // strictly gives the wrong answer.
+    auto rowform = [](const ggml_tensor * t) {
+        return (t->ne[2] == 1 || (uint64_t) t->nb[2] == (uint64_t) t->ne[1]*t->nb[1]) &&
+               (t->ne[3] == 1 || (uint64_t) t->nb[3] == (uint64_t) t->ne[2]*t->nb[2]);
+    };
+    if (!rowform(src0) || !rowform(src1) || !rowform(dst)) {
+        return false;
+    }
+    if (src0->ne[1] != dst->ne[1] || src0->ne[2] != dst->ne[2] || src0->ne[3] != dst->ne[3] ||
+        src1->ne[1] != dst->ne[1] || src1->ne[2] != dst->ne[2] || src1->ne[3] != dst->ne[3]) {
+        return false;
+    }
+
+    const int64_t nrows = dst->ne[1]*dst->ne[2]*dst->ne[3];
+    if (nrows <= 0 || nrows > INT_MAX) {
+        return false;
+    }
+
+    const int nblk = (int) ((nrows + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE);
+    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(nblk, CUDA_CONCAT_BLOCK_SIZE, 0, stream);
+    ggml_cuda_kernel_launch(concat_rows_vec16, lp,
+                            (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+                            (int) ne00, (int) nrows,
+                            (int64_t) src0->nb[0], (int64_t) src0->nb[1],
+                            (int64_t) src1->nb[0], (int64_t) src1->nb[1],
+                            (int64_t) dst->nb[1]);
+    return true;
+}
+
 template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
+    if (sizeof(T) == 4 && concat_rows_cuda(src0, src1, dst, dim, stream)) {
+        return;
+    }
+
     if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
         const T * src0_d = (const T *) src0->data;
         const T * src1_d = (const T *) src1->data;
