@@ -133,7 +133,7 @@ struct rms_norm_convert_dst {
 
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
 // T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
-template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void, bool do_pre_add = false, int max_cache = 5>
+template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void, bool do_pre_add = false, int max_cache = 6>
 static __global__ void rms_norm_f32(const T *     x,
                                     T *           dst,
                                     const int     ncols,
@@ -802,7 +802,7 @@ static void group_norm_f32_cuda(
     }
 }
 
-// max_cache 5 so a 5120-wide row is cached too; GGML_CUDA_NORM_CACHE_LEGACY=1 keeps the old limit of 4
+// max_cache 6 so a 5376-wide row (Gemma 4) is cached too; GGML_CUDA_NORM_CACHE_LEGACY=1 keeps the old limit of 4
 // only the scalar <1024> instantiations have the register cache, every other one is launched as is
 template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply, bool do_add, bool do_scale, typename T_add, typename T_convert, bool do_pre_add, typename... Args>
 static void rms_norm_f32_launch(const ggml_cuda_kernel_launch_params & launch_params, Args &&... args) {
@@ -812,7 +812,7 @@ static void rms_norm_f32_launch(const ggml_cuda_kernel_launch_params & launch_pa
         if (legacy) {
             ggml_cuda_kernel_launch(rms_norm_f32<T, block_size, vpt, do_vec, do_multiply, do_add, do_scale, T_add, T_convert, do_pre_add, 4>, launch_params, std::forward<Args>(args)...);
         } else {
-            ggml_cuda_kernel_launch(rms_norm_f32<T, block_size, vpt, do_vec, do_multiply, do_add, do_scale, T_add, T_convert, do_pre_add, 5>, launch_params, std::forward<Args>(args)...);
+            ggml_cuda_kernel_launch(rms_norm_f32<T, block_size, vpt, do_vec, do_multiply, do_add, do_scale, T_add, T_convert, do_pre_add, 6>, launch_params, std::forward<Args>(args)...);
         }
     } else {
         ggml_cuda_kernel_launch(rms_norm_f32<T, block_size, vpt, do_vec, do_multiply, do_add, do_scale, T_add, T_convert, do_pre_add>, launch_params, std::forward<Args>(args)...);
