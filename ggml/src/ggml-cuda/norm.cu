@@ -123,7 +123,7 @@ static __device__ __forceinline__ void rms_norm_store4(T * dst, const int i, con
 }
 
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
-template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, bool do_pre_add = false, int max_cache = 6>
+template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, bool do_pre_add = false, int max_cache = 6, bool grid_loop = true>
 static __global__ void rms_norm_f32(const T *     x,
                                     T *           dst,
                                     const int     ncols,
@@ -339,6 +339,11 @@ static __global__ void rms_norm_f32(const T *     x,
                         store(col, ggml_cuda_cast<float>(xc[col]));
                     }
                 }
+            }
+
+            if constexpr (!grid_loop) {
+                // the grid covers every channel and sample: one iteration, no trailing sync
+                return;
             }
 
             if constexpr (block_size > WARP_SIZE) {
@@ -738,18 +743,43 @@ static void group_norm_f32_cuda(
 
 // max_cache 6 so a 5376-wide row (Gemma 4) is cached too; GGML_CUDA_NORM_CACHE_LEGACY=1 keeps the old limit of 4
 // only the scalar <1024> instantiations have the register cache, every other one is launched as is
+// the grid-stride loop over channels/samples (#28175) only runs in the scalar 1024-thread kernels when grid.y/z were
+// clamped: its state raises them above 32 registers (one block per SM instead of two) and costs ~0.5 us per single-row
+// call. The float4 kernels (#29720) keep upstream's loop: without it they measured slower on sm_60 (Gemma 4, 5376-wide
+// rows: RMS_NORM+MUL 5.56 vs 5.36 us, tg -0.14%), except the float4 1024-thread pre-add, which is faster without it
+// (5120-wide decode rows on Qwen3.8: 6.75 vs 7.00 us, tg +0.1-0.3%, pp2048 +0.2%)
 template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply, bool do_add, bool do_scale, typename T_add, bool do_pre_add, typename... Args>
-static void rms_norm_f32_launch(const ggml_cuda_kernel_launch_params & launch_params, Args &&... args) {
+static void rms_norm_f32_launch(const ggml_cuda_kernel_launch_params & launch_params, const T * x, T * dst,
+        const int ncols, const int nchannels, const int nsamples, Args &&... args) {
     if constexpr (block_size >= 1024 && !do_vec) {
+        static bool force_loop = getenv("GGML_CUDA_NORM_GRID_LOOP") != nullptr &&
+                                 std::atoi(getenv("GGML_CUDA_NORM_GRID_LOOP"));
+        const bool grid_loop = force_loop || nchannels > UINT16_MAX || nsamples > UINT16_MAX;
         static bool legacy = getenv("GGML_CUDA_NORM_CACHE_LEGACY") != nullptr &&
                              std::atoi(getenv("GGML_CUDA_NORM_CACHE_LEGACY"));
         if (legacy) {
-            ggml_cuda_kernel_launch(rms_norm_f32<T, block_size, vpt, do_vec, do_multiply, do_add, do_scale, T_add, do_pre_add, 4>, launch_params, std::forward<Args>(args)...);
+            if (grid_loop) {
+                ggml_cuda_kernel_launch(rms_norm_f32<T, block_size, vpt, do_vec, do_multiply, do_add, do_scale, T_add, do_pre_add, 4, true>, launch_params, x, dst, ncols, nchannels, nsamples, std::forward<Args>(args)...);
+            } else {
+                ggml_cuda_kernel_launch(rms_norm_f32<T, block_size, vpt, do_vec, do_multiply, do_add, do_scale, T_add, do_pre_add, 4, false>, launch_params, x, dst, ncols, nchannels, nsamples, std::forward<Args>(args)...);
+            }
         } else {
-            ggml_cuda_kernel_launch(rms_norm_f32<T, block_size, vpt, do_vec, do_multiply, do_add, do_scale, T_add, do_pre_add, 6>, launch_params, std::forward<Args>(args)...);
+            if (grid_loop) {
+                ggml_cuda_kernel_launch(rms_norm_f32<T, block_size, vpt, do_vec, do_multiply, do_add, do_scale, T_add, do_pre_add, 6, true>, launch_params, x, dst, ncols, nchannels, nsamples, std::forward<Args>(args)...);
+            } else {
+                ggml_cuda_kernel_launch(rms_norm_f32<T, block_size, vpt, do_vec, do_multiply, do_add, do_scale, T_add, do_pre_add, 6, false>, launch_params, x, dst, ncols, nchannels, nsamples, std::forward<Args>(args)...);
+            }
+        }
+    } else if constexpr (block_size >= 1024 && do_pre_add) {
+        static bool force_loop = getenv("GGML_CUDA_NORM_GRID_LOOP") != nullptr &&
+                                 std::atoi(getenv("GGML_CUDA_NORM_GRID_LOOP"));
+        if (force_loop || nchannels > UINT16_MAX || nsamples > UINT16_MAX) {
+            ggml_cuda_kernel_launch(rms_norm_f32<T, block_size, vpt, do_vec, do_multiply, do_add, do_scale, T_add, do_pre_add, 6, true>, launch_params, x, dst, ncols, nchannels, nsamples, std::forward<Args>(args)...);
+        } else {
+            ggml_cuda_kernel_launch(rms_norm_f32<T, block_size, vpt, do_vec, do_multiply, do_add, do_scale, T_add, do_pre_add, 6, false>, launch_params, x, dst, ncols, nchannels, nsamples, std::forward<Args>(args)...);
         }
     } else {
-        ggml_cuda_kernel_launch(rms_norm_f32<T, block_size, vpt, do_vec, do_multiply, do_add, do_scale, T_add, do_pre_add>, launch_params, std::forward<Args>(args)...);
+        ggml_cuda_kernel_launch(rms_norm_f32<T, block_size, vpt, do_vec, do_multiply, do_add, do_scale, T_add, do_pre_add>, launch_params, x, dst, ncols, nchannels, nsamples, std::forward<Args>(args)...);
     }
 }
 
