@@ -2338,3 +2338,7 @@ on `qwen35` that the kill switches above do not explain points here first.
   without a replay and up to 2 tokens; MTP line +0.91%, now -0.70% against b12212 (plan item RG), tg
   unchanged. Open: with the stock-math set the server's MTP path does not reproduce stock (plan item
   SW3S).
+  On the user's go, pushed to the fork and production `/home/krk/llama.cpp` switched to `p100-b12949`
+  (`2b392db0b`, README step 1): full rebuild 21 min, 0 warnings; the b12212 binaries kept as
+  `build-p100-b12212` (`build-p100-b11682` is still there too). Smoke: pp512 263.05, tg64 33.40 t/s
+  (b12212 production: 262.69 / 33.04), text equal to stock's, no `a16k_check`. Not started serving.
