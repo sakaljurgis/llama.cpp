@@ -18,21 +18,23 @@ Every patch also carries its reasoning in the comments it adds to the source.
 
 ## Branch layout
 
-- Base: upstream `master` at `d78f4255d` (tag `b12212`, master of 2026-11-09).
+- Base: upstream `master` at `ee4671584` (tag `b12949`, master of 2026-12-02).
 - One commit per patch, subject `p100: NN-name`, in the original numeric order.
   Order matters: several patches touch the same lines and later ones build on earlier ones.
 - Commits after the patch series: the meta backend gist, this document, and local patches
   written for this machine with subject `p100x: NN-name`, numbered from 31 so they never collide
   with the upstream patch repo's 01-30 (see "Local patches" below). 09, 22 and 28 are not on the
-  branch (deferred, see below); 03, 06 and 08 were dropped (superseded upstream, see below).
-- `p100x: 19b-pre-add-float4` (2026-11-12, after 48) is a follow-up to patch 19 (section 19b), kept as
-  its own commit so the published branch was not rewritten. Fold it into 19 at the next rebase.
+  branch (deferred, see below); 03, 06 and 08 were dropped (superseded upstream, see below), and 24
+  and 25 on b12949 (superseded by upstream's in-place recurrent states, see the b12949 rebase section).
+- Patch 19 includes the float4 pre-add written on 2026-11-12 as `p100x: 19b-pre-add-float4` (section
+  19b). It was folded into 19 on b12949; two of its hunks sit in 40 and 46, which introduce the code they
+  extend.
 - One branch per upstream base, named `p100-b<build>` (`p100-b10133`, `p100-b10630`,
-  `p100-b10758`, `p100-b11436`, `p100-b11682`, `p100-b12212`). A rebase starts a new branch and leaves
-  the old one untouched, so every build stays available for recovery. This document describes
-  `p100-b12212`; what the rebase from `p100-b11682` changed is in "Rebase onto d78f4255d (b12212)" below.
+  `p100-b10758`, `p100-b11436`, `p100-b11682`, `p100-b12212`, `p100-b12949`). A rebase starts a new branch
+  and leaves the old one untouched, so every build stays available for recovery. This document describes
+  `p100-b12949`; what the rebase from `p100-b12212` changed is in "Rebase onto ee4671584 (b12949)" below.
 
-## Status per patch (against d78f4255d)
+## Status per patch (against ee4671584)
 
 Scope tags are from the patch repo. "Fires" says whether the patch does anything for the
 models listed above; inert patches are kept to stay close to the upstream patch set.
@@ -40,30 +42,30 @@ models listed above; inert patches are kept to stay close to the upstream patch 
 | # | Patch | Scope | Status | Fires for our models |
 |---:|---|---|---|---|
 | 01 | vmad-dp4a-sm60 | sm_60 | clean | yes (all quantized matvec) |
-| 02 | mmvq-rows-per-block-sm60 | pre-Turing | moved (b12212, #30517) | yes |
-| 04 | concat-non-cont-flat | CUDA | clean | qwen35 (delta-net) |
+| 02 | mmvq-rows-per-block-sm60 | pre-Turing | moved (b12212, #30517); moved (b12949, #25479 PASCAL_DP4A table, #31268 ORIN table) | yes |
+| 04 | concat-non-cont-flat | CUDA | moved (b12949, #33006: context only) | qwen35 (delta-net) |
 | 05 | mmvf-f32-pascal | pre-Turing | clean | yes (batch 2-8 F32 matvec) |
 | 07 | mmvq-moe-rows-sm60 | all archs | clean | MoE only |
 | 08 | mmvq-mmid-batch-sm60 | pre-Volta | **dropped** (b11682, superseded by #27828, see the rebase section) | MoE only |
 | 09 | mmvq-nwarps-small-k-sm60 | pre-Turing | **deferred** (see below) | MoE only |
-| 10 | mmvq-q8-1-activation-cache | CUDA | moved (b11682, #30420: initializers only) | yes |
+| 10 | mmvq-q8-1-activation-cache | CUDA | moved (b11682, #30420: initializers only); moved (b12949, #32533: `quantize_row_q8_1_cuda` signature) | yes |
 | 11 | penalties-direct | host | clean | yes (CPU sampling with penalties) |
 | 12 | mmvq-f16-sm60 | sm_60 | clean | Q4_1 only, inert for K-quants |
 | 13 | sampler-prefilter | host | fixed (see below); moved (b11436, #27694) | yes (CPU sampling) |
 | 14 | getrows-narrow-rows | CUDA | clean | with 15 |
-| 15 | mtp-draft-vocab | model | moved (b11682, #29600) | off unless `LLAMA_MTP_DRAFT_VOCAB` is set |
+| 15 | mtp-draft-vocab | model | moved (b11682, #29600); fixed (b12949, #32669: weight scales in `w_scales`) | off unless `LLAMA_MTP_DRAFT_VOCAB` is set |
 | 16 | cpy-fastdiv | CUDA | clean | yes |
-| 17 | norm-register-cache | CUDA | moved (b11436, #29393); rewritten (b11682, #28175); rewritten (b12212, #29720: the cache is now in the scalar path only) | since 19b only on rows the #29720 float4 path refuses (Qwen3.8-27B: no scalar norm launch at decode or pp); 19's pre-add norms with `GGML_CUDA_PRE_ADD_SCALAR=1` |
-| 18 | fuse-sibling-nodes | CUDA | moved (b11682, #29807); fused L2_NORM refuses ne2/ne3 > 65535 | practically no: the CPY part does not fire at tg, and with MTP it merged the conv-snapshot CPYs that #30878/#31660 replaced on b12212 (0 per verify step, b11682: 48); the L2_NORM part is dead on qwen35 since #28068 |
-| 19 | fuse-pre-add-rms-norm | CUDA | moved (b11436, #29393); rewritten (b11682, #28175); rewritten (b12212, #29720), then not bit-identical to stock (rebase section) until 19b (2026-11-12, `p100x: 19b-pre-add-float4`: float4 pre-add, bit-identical to stock again) | yes |
-| 20 | fuse-add-unary-mul | CUDA (delta-net) | clean | qwen35 |
-| 21 | sched-reset-lazy | host | clean | yes |
+| 17 | norm-register-cache | CUDA | moved (b11436, #29393); rewritten (b11682, #28175); rewritten (b12212, #29720: the cache is now in the scalar path only); moved (b12949, #32135: kernel templated on the data type) | since 19b only on rows the #29720 float4 path refuses (Qwen3.8-27B: no scalar norm launch at decode or pp); 19's pre-add norms with `GGML_CUDA_PRE_ADD_SCALAR=1` |
+| 18 | fuse-sibling-nodes | CUDA | moved (b11682, #29807); fused L2_NORM refuses ne2/ne3 > 65535; moved (b12949, #33087: fusion code in `fusion.cu`) | practically no: the CPY part does not fire at tg, and with MTP it merged the conv-snapshot CPYs that #30878/#31660 replaced on b12212 (0 per verify step, b11682: 48; b12949: 0, the CPY counts per verify step equal stock's); the L2_NORM part is dead on qwen35 since #28068 |
+| 19 | fuse-pre-add-rms-norm | CUDA | moved (b11436, #29393); rewritten (b11682, #28175); rewritten (b12212, #29720), then not bit-identical to stock (rebase section) until 19b (2026-11-12, `p100x: 19b-pre-add-float4`: float4 pre-add, bit-identical to stock again); 19b folded in and moved (b12949, #32135, #33087) | yes |
+| 20 | fuse-add-unary-mul | CUDA (delta-net) | moved (b12949, #33087) | qwen35 |
+| 21 | sched-reset-lazy | host | fixed (b12949, #30685: a third per-entry array) | yes |
 | 22 | decode-sched-slots | host | **deferred** (see below) | speculative decoding only |
-| 23 | fuse-gdn-beta-sigmoid | CUDA (delta-net) | fixed (b11682, #29353) | qwen35 |
-| 24 | fuse-gdn-state-gather | CUDA (delta-net) | fixed (b11682, #30087 / #29353) | qwen35 |
-| 25 | gdn-gather-single-snapshot | CUDA (delta-net) | clean | qwen35 |
+| 23 | fuse-gdn-beta-sigmoid | CUDA (delta-net) | fixed (b11682, #29353); moved (b12949, #31669 GDN replay, #33087) | qwen35 at plain decode (-0.45% tg without it); with MTP it fires too (0 SIGMOIDs per verify step against 48) but the production line is unchanged within noise |
+| 24 | fuse-gdn-state-gather | CUDA (delta-net) | **dropped** (b12949, superseded by #28841/#30139: the states are read in place, see the rebase section) | - |
+| 25 | gdn-gather-single-snapshot | CUDA (delta-net) | **dropped** (b12949, with 24) | - |
 | 26 | cpy-fused-rows | CUDA | clean | yes |
-| 27 | fuse-concat-gather | CUDA (delta-net) | clean | qwen35 |
+| 27 | fuse-concat-gather | CUDA (delta-net) | **rewritten** (b12949: the GET_ROWS -> CONCAT fold is gone with 24, the per-row concat stays) | qwen35 at plain decode (dim-0 conv concat, 16-byte rows; 48 x 3.08 us against upstream's 4.27, -0.53% tg without it); not with MTP (the replay concat is along dim 1: 52 `concat_cont` per verify step, as stock) |
 | 28 | top-k-partial | CUDA | **deferred** (see below) | GPU sampling only |
 | 29 | mmvq-iq3xxs-grid-smem | CUDA | clean | IQ3_XXS only |
 | 30 | mmvq-ksigns-smem | CUDA | clean | IQ2/IQ3 only |
@@ -143,12 +145,231 @@ On b11682 both needed source changes after merging clean (#30087 four state colu
 gather indexing; #29353 GDN MMA kernel skipped while 23 or 24 is active), see "Rebase onto f12aaa344
 (b11682)". Patch 46 puts the decode GDN kernel back to one column per warp on Pascal.
 
+On b12949 24 was dropped: since #28841/#30139 the GDN reads its state as a view of the cache, so there is
+no state GET_ROWS left to fold (see "Rebase onto ee4671584 (b12949)"). 23 was moved into `fusion.cu`
+(#33087) and onto the replay kernel of #31669.
+
 ### 28 top-k-partial
 
 Conflicts with upstream #27466 (`f8dbcd618`, "ROCm: add radix TOP_K for long rows"), which
 rewrote most of `top-k.cu`; the conflict is one block covering the whole region 28 edits. Only
 used with GPU (backend) sampling, which is off here, so deferred on 2026-09-02 instead of
 re-implemented. Revisit if GPU sampling is switched on.
+
+## Rebase onto ee4671584 (b12949)
+
+2026-12-03: `p100-b12212` (`0ed05322c`) rebased onto `ee4671584` (tag b12949, 737 upstream commits) as
+`p100-b12949`, then 19b folded into 19. 22 commits conflicted (02, 04, 10, 15, 17, 18, 19, 20, 21, 23, 24,
+25, 27, 32, 35, 36, 38, 40, 42, 46, 47 and 19b). 24 and 25 were dropped and 27 was cut down to its per-row
+concat. Three merges that applied clean were wrong: 02's removal of `mmvq_two_rows_ncols1` (upstream calls
+it again), 15's `build_draft_head` (`output_s` is gone) and the gist (#32983's new lookups). No new commit
+was needed. The branch has 76 commits; 53 are `=` in `git range-diff` (the 35 doc commits and 18 of the 41
+code commits).
+
+- Fusion (#33087, "move the fusion code out of ggml-cuda.cu"): `ggml_cuda_can_fuse`, `ggml_cuda_try_fuse` and
+  the alloc dependencies of graph_optimize moved to the new `fusion.cu`, which exports `ggml_cuda_try_fuse`;
+  the `GGML_CUDA_DISABLE_FUSION` check moved to its callers. In 18, 19, 20 and 23 the conflict was the whole
+  old fusion block. The rules were moved by hand to the same places relative to upstream's: 23's SIGMOID ->
+  GATED_DELTA_NET rule after the MUL_MAT_ID shared-expert and MoE weighted-reduction rules and before the
+  GDN -> cpy rule; 18's CPY run, 19's pre-add, 20's ADD -> UNARY -> MUL and 18's L2_NORM run after the
+  SSM_SCAN -> cpy rule and before topk-moe. The helpers sit right before `ggml_cuda_try_fuse`, and
+  `fusion.cu` includes `cpy.cuh`. Upstream's new Inkling 2 chains run first; they match other ops. #32239
+  changed the quantized matvec fusion gate from `cc <= PASCAL` to `cc < VOLTA`; it never fired on the P100
+  before either, and 32-35/41 take the call before the fused path.
+- 02 (`mmvq.cu`): #25479 adds an `MMVQ_PARAMETERS_PASCAL_DP4A` table for NVIDIA with a highest compiled arch
+  of 610-699 (sm_61/62; our sm_60 build stays GENERIC), and #31268 an ORIN table that calls
+  `mmvq_two_rows_ncols1`. GENERIC returns 02's 4 rows at one column and keeps 4 at 2-4 columns;
+  PASCAL_DP4A and RDNA1 keep upstream's two-row rule. 02 used to remove `mmvq_two_rows_ncols1` as unused;
+  that removal merged clean and would not have compiled, so the helper stays. Git had also put 02's 2-4
+  column hunk into ORIN's switch; ORIN is upstream's again. GENERIC now means sm_50-60, plus Ampere and
+  newer except DGX Spark and Orin.
+- 04 (`concat.cu`): context only, next to #33006 (grid y/z capped at 65535 in the non-contiguous kernel).
+  04's flat kernel is a 1D grid-stride loop and has no such limit.
+- 10 (`mmvq.cu`): #32533 (BF16 src1 for MUL_MAT) changed `quantize_row_q8_1_cuda` to `(x, type_src1, vy,
+  ne00, ...)` and dropped `src1_d`; both quantize calls of the cache pass `src1->data, src1->type`. The cache
+  key does not include the type; a tensor's type is fixed within a graph and the cache is cleared per graph.
+- 15 (`llama-model.h`, `qwen35.cpp`, `qwen35moe.cpp`): #32669 (apply `.scale` tensors automatically) removed
+  `model.output_s`/`output_in_s` and the scale argument of `build_lora_mm`; scales are looked up in
+  `llama_model::w_scales`. The graph guard `head_s == nullptr` is now `get_weight_scale(head_w) == nullptr &&
+  get_input_scale(head_w) == nullptr`. `build_draft_head` in `llama-model.cpp` merged clean but used
+  `output_s`; it now declines an LM head with a weight or an input scale (before: weight scale only).
+- 17, 19, 40, 42, 46 (`norm.cu`): #32135 (BF16 RMS_NORM) made the kernel `rms_norm_f32<T, block_size, vpt,
+  do_vec, do_multiply, do_add, do_scale, T_add>` (x/dst float or bf16), with `rms_norm_load4/store4` in the
+  float4 path and `ggml_cuda_cast` in the scalar loop; the launchers and `rms_norm_mul_f32_cuda` are
+  templated on the dst type. The patches' template parameters (`do_pre_add`, `max_cache`, `grid_loop`)
+  follow `T_add`. #32500's "tune block size" changed only `rms_norm_mul_rope` in `rope.cu`.
+  - 17: the cache reads `ggml_cuda_cast<float>(xc[col])` and stores `ggml_cuda_cast<T>(...)`.
+  - 19 (with 19b): the pre-add is F32 only (`static_assert`, and the pre-add branch of
+    `rms_norm_mul_f32_cuda` under `if constexpr (std::is_same_v<T, float>)`), so no bf16 pre-add kernel is
+    instantiated. The float4 prologue replaces upstream's `rms_norm_load4(xc, i)` by the float4 add; the
+    squares, reduction, `rsqrtf` and multiply are upstream's code in upstream's order, so 19b's
+    bit-identity argument holds. The fusion predicate stays F32 only, while upstream's {RMS_NORM, MUL}
+    conditions now also accept BF16.
+  - 40, 42: `rms_norm_f32_launch<T, ..., T_add, do_pre_add>`; 46: it takes `const T * x, T * dst`.
+  - The fold: 19b's call of the 40 helper in `RMS_NORM_LAUNCH` moved into 40, and the no-loop launch of the
+    float4 1024-thread pre-add into 46, the commits that introduce that code. Tip before the fold
+    `5342c1d2b`, after it `616c1b623`, `git diff` between them empty; each commit of the group was compiled
+    on its own (0 warnings).
+- 21 (`ggml-backend.cpp`): #30685 (allow input async copies) added a third per-hash-entry array,
+  `hv_tensor_requires_copy`, which `ggml_backend_sched_reset` zeroes with the other two. 21 now also zeroes
+  it once in `ggml_backend_sched_new` and clears it per used entry. Its writer (the split-input loop) and its
+  two readers go through `hash_id` (find-or-insert), so 21's invariant holds.
+- 23 (`gated_delta_net.cu`): #31669 (GDN replay instead of rollback) gives the kernel a `replay` template flag
+  and a `gdn_replay_args` parameter (the pending k/v/gate/beta of up to n_rs_seq + 1 tokens, replayed before
+  the new ones; the op can also store the new tokens' inputs, fused from 4 CPYs), a `GDN_LAUNCH_N` macro and a
+  replay-only MMA launch. `beta_pre/beta_sig` follow the replay arguments, and both MMA branches are skipped
+  with the folded sigmoid (MMA never runs on sm_60 anyway). The replay loop reads its betas from the pending
+  rows, and the fused store writes the sigmoid value, as the unfused CPY of the SIGMOID output does.
+- 24 dropped, superseded by #28841/#30139 ("read recurrent states in place instead of copying"). `build_rs`
+  returns a view of the cache when the states are not snapshots (`from_cache`, `llama-graph.cpp:4223-4234`),
+  and snapshots are off for qwen35 (`get_rs_snapshots()` is `n_rs_seq != 0 && !rs_replay`, and `rs_replay`
+  is set for delta-net models whenever `n_rs_seq > 0`). `qwen35.cpp` builds the SSM state with that
+  `build_rs`, so the GDN's state input is a reshape of a view of `ssm_states_all`: the GET_ROWS that 24
+  folded has no rows when the states are in place and otherwise only feeds the move CPY. 24's rule cannot
+  match any more; its idea, reading the state straight from the cache, is upstream's now. Measured on
+  krk-lab (Q4_K_M, nsys census of steady decode, per token per card): no per-layer state gather on the
+  branch or on stock. The gather (`k_get_rows_float_vec`, plus the conv rows, fills and large copies) runs
+  only in the first two evals of a run, which start from fresh cells, and identically on stock. The GDN
+  reads the cache view at 48 x 9.99 us (b12212, with 24's gather inside: 48 x 12.14 us). The port of 24
+  that was tried before dropping it is kept in `~/p100-opt/b12949/p24-ported-attempt.diff`.
+- 25 dropped with 24 (it only changed 24's index snapshot). Its 48 small device-to-device copies per token
+  are gone: 6.8 memcpys per token per card at steady decode (b12212: 58.7; stock b12949: 6.8).
+- 27 (`concat.cu`): the GET_ROWS -> CONCAT fold depended on 24's deferral machinery and has nothing left to
+  fold: `build_conv_state` concatenates a view of the cache, and the replay conv concat
+  (`build_conv_state_replay`) is along dim 1, which the fold never took. Kept: the per-row concat for
+  16-byte dst rows (`GGML_CUDA_DISABLE_CONCAT_ROWS`), the only part that ran without the fold, reduced to
+  `concat_rows_vec16` (same arithmetic and order). Gone: `GGML_CUDA_DISABLE_FUSE_CONCAT_GATHER`,
+  `ggml_cuda_concat_can_fuse_gather` and the deferral in `ggml_cuda_try_fuse`.
+- Gist (`ggml-backend-meta.cpp`): applied clean, but #32983 (TP: assign data to a single device) added a
+  `GGML_BACKEND_SPLIT_AXIS_NONE` case to memset/set/get/set_async/get_async that looks the shard up with
+  `ggml_backend_meta_buffer_simple_tensor(tensor, j)`, which returns nullptr under the gist for every
+  tensor that is not statically registered. The grep rule found 5 new callers; they use
+  `scratch.get(tensor, j)` now, like the other cases, and the grep lists only the definition and the call in
+  `ggml_backend_meta_simple_tensor_ensure` again. 45 applied clean. The other meta changes (#33178, #28898,
+  #30685, #31669's split rules for the replay rows, #32126, #32669, #29801) merged clean.
+- 32 (`common.cuh`): context only (24/25's members used to follow the q8_1 cache).
+- 35 (`mmvq.cu`): #32805 added a VEGA20 branch at the end of `ggml_cuda_should_use_mmvq` where 35 adds its
+  GP100 branch; both are kept. The few-row MMQ of #31533 (2-24 columns) is gated on Ampere MMA or AMD WMMA,
+  so the sm_60 dispatch still reaches `ggml_cuda_should_use_mmvq`.
+- 36, 38 (`fattn-tile.cuh`): #32901 (refactor and deduplicate FA data loading) removed
+  `flash_attn_tile_load_tile`, and #33063/#33178 (indexed bias), #32520/#33427 (kv_rows) and #30370 (GCN
+  sparse) templated the kernel as `flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap,
+  bias_indexed, type_K, type_V, use_kv_rows, use_sparse>`. 36 was reimplemented on that: `cfg` is the last
+  kernel template parameter, `launch_fattn_tile_one` and `launch_fattn_tile_cfg` carry `type_K, type_V,
+  bias_indexed, use_kv_rows`, every `cols_per_block` case goes through `launch_fattn_tile_cfg`, and the
+  GQA 6 launches pass `type_K, type_V, false, false` like upstream's other non-indexed launches. The
+  `launch_fattn` argument list is unchanged (`nbatch_fa, true, true, false, false, warp_size`). 38's
+  tie-break and the FATTN_LOG hunks merged clean; `ntiles_KV` is still computed from `n_kv_cols` (`K->ne[1]`
+  without kv_rows). The tile instances are still F16/F16 only.
+- 47 (`server-task.cpp`): #32154 (server refactor, `server_slot_sched`) moved `server_prompt_cache` to
+  `server-slot-sched.cpp`; the conflict was the whole moved block, and 47's two lines are in
+  `server_prompt_cache::alloc` there.
+- 19b (`tests/test-backend-ops.cpp`): #31753 (SYCL ADD + RMS_NORM + MUL fusion) added upstream's own
+  `test_add_rms_norm_mul` (same op name ADD_RMS_NORM_MUL; its `fusion_test_nodes` also checks the ADD output;
+  widths 1020 to 16384). 19b's struct is `test_add_rms_norm_mul_ext` now. Both run, and upstream's cases also
+  go through 19 on CUDA.
+
+Checked and unchanged:
+
+- 31, 37 (`server-context.cpp`, 31 upstream commits): `create_checkpoint` is byte-identical between the two
+  bases. The restore logic moved into `server_prompt::get_reuse` (#32154) with the same `pos_next`/`n_past`
+  arithmetic, so 31's adoption test (`n_tokens`, `pos_min`, `pos_max`) still sees the restored checkpoint, and
+  37's recycling is unchanged. The checkpoint still carries `data_spec`, restored with it.
+- 05 (`mmvf.cu`): `ggml_cuda_should_use_mmvf` takes `src0` now (#31959, #32533); 05's branch is unchanged.
+- 12, 32, 33: the HFMA2 hooks require an F32 src1, so #32533's BF16 src1 never reaches them.
+- 14 (`getrows.cu`): #33140 fixed the step of `k_get_rows`; 14's narrow kernel is separate.
+- 16, 18, 26 (`cpy.cu`): #28413 (FP8) added branches before the F32 -> F32 one; the F32 dispatch that
+  `ggml_cuda_cpy_fused` mirrors is unchanged.
+- 11, 13, 43: `common/sampling.cpp` changed only in grammar validation (#32377, #31478); `llama-sampler.cpp`
+  only lost the trigger-words API (#30565).
+- 44: `ggml_cuda_mul_mat_cublas` gained a BF16 compute type when `prefer_fp32_acc` (#30672), which needs fast
+  BF16 hardware: false on sm_60.
+- 46 (GDN part): the dispatcher keeps the name `launch_gated_delta_net<KDA, keep_rs_t, replay>`, so upstream's
+  macro calls it unchanged; the replay loop is generic in `cols_per_warp`. The validation found one column
+  slower inside the replay, so the dispatcher now leaves replays to four columns (section 46).
+
+Upstream changes without a conflict that matter here:
+
+- #28841/#30139 (above): qwen35's recurrent states are read and written in place, no per-layer state
+  gather. #31669: with MTP (`n_rs_seq > 0`) the GDN replays the kept tokens instead of restoring snapshots;
+  the conv window comes from a per-graph `rs_rep_cols` input and one GET_ROWS per layer, the pending
+  k/v/gate/beta are gathered per layer (3 GET_ROWS), and the op stores the new ones (fused CPYs). The MTP
+  conv-snapshot index chain of #30878/#31660 (ARANGE + SCALE_BIAS + CAST + SET_ROWS per GDN layer, plan item
+  M31660) is not built on qwen35 any more. MTP census (Q6_K q8_0, per verify step per card): 196
+  `k_get_rows_float` (3.3 us; 4 per GDN layer), 52 dim-1 `concat_cont` (5.6 us), 48 `cpy_scalar_transpose`
+  (4.3 us) and 48 large device-to-device copies, the same on stock. Gone against b12212: the index chain
+  (48 each of ARANGE, SCALE, SET_ROWS and CAST) and 25's 48 small copies. Kernels per verify step per card:
+  branch 2159, b12212 2151, stock 2580; memcpys 90, 91, 90.
+- #31927: the MTP draft reads the target hidden states from a device buffer.
+- #32500: RMS_NORM + MUL + MROPE/IMROPE fused (qwen35's attention q/k norms, every 4th layer), stock and
+  branch alike. It does not touch 19's predicate: those norms have no residual ADD in front.
+- #32135 (BF16 RMS_NORM) and #32533 (BF16 src1 for MUL_MAT): our graphs are F32 there.
+- #25479 (PASCAL_DP4A MMVQ table) and #31352 (Pascal DP4A MMQ I tile): sm_61/62 only (highest compiled arch
+  >= 610); the P100 keeps GENERIC and the non-DP4A MMQ configuration. Nothing to measure here.
+- #32154: server prompt cache and slot scheduling moved to `server-slot-sched.cpp`. #33373 (no re-verify on
+  checkpoint replay at temp 0), #30997 (retry the prompt-cache restore after clearing idle slots), #28992
+  (skipped prompt-cache lookups).
+
+Validation on krk-lab, 2026-12-03 (Opus agent, report `~/p100-opt/b12949/REPORT.md`). Arms: new =
+`p100-b12949`, up = stock `ee4671584`, old = `p100-b12212` (`0ed05322c`, with 19b). The models were read
+from the failing data SSD with the link at 3.0 Gbps, under a stop-on-any-new-disk-line rule; no disk error
+after 11:17.
+
+- Builds: up and old 0 warnings. `test-llama-archs` new 10/10, up 3/3 (604 tests each).
+- check6 (36/38 on the templated tile kernel): new with `GGML_CUDA_FATTN_TILE_LEGACY=1` equals stock in
+  22/22 rows to the last digit, and old reproduces b12212's log in 44/44 rows. The patched mode runs at
+  old's speed (n_kv 65536: 262.2 vs 261.1 us) and up to 1.42x faster than stock (371.3 us). The harness
+  writes the precision op parameter directly, since #29801 removed `ggml_flash_attn_ext_set_prec`.
+- Registers equal old: float4 pre-add 40 (loop 48), scalar pre-add 32 (loop 56); 36's P100 tile
+  configuration 128/128/80/96 (old 128/128/79/96).
+- Q4_K_M greedy: short, all 7 arms equal stock (769b6847). Long: up = sw3 (the stock-math set)
+  = 89b1c355; new = old = 5f8aab84, b12212's text, also with `GGML_CUDA_NORM_CACHE_LEGACY=1`,
+  `GGML_CUDA_NORM_GRID_LOOP=1` or `GGML_CUDA_PRE_ADD_SCALAR=1`, and with the set's tile or GDN switch
+  alone. It first differs from stock at generated token ~70, a near tie: the set's F16_K switch alone
+  gives a third text (13ced6da).
+  Perplexity (Q4_K_M, F16 cache, 20 chunks): up 6.0681, new 6.0681 equal to up in 20/20 chunks, sw3 20/20,
+  old 6.0663 (the b12212 reference). A16K check: 0 lines, raw and chat.
+- Kernel census, Q4_K_M steady decode (evals 2-32 of `llama-bench -n 32`), per token per card: new 1698.6
+  kernels and 28.82 ms, old 1730.6 and 28.99 ms, up 2084.5 and 42.53 ms. 19 fires 128 times (float4
+  pre-add 6.64 us, no stray ADD), 20 48, 23 leaves 0 SIGMOIDs, 27's `concat_rows_vec16` 48 x 3.08 us. No
+  tensor gets the new `AXIS_NONE` split (META_DEBUG).
+- Q4_K_M bench (`llama-bench -r 5`, two passes, median of 10), new vs old: pp512 +0.21%, pp2048 +0.34%,
+  tg128 +1.14% (33.67 vs 33.29), tg128 at depth 16384 +1.06%; tg128 against stock +45.2%. Kernel time at
+  steady decode -167 us per token per card: the in-place GDN -106 us, #32500's RMS_NORM + MUL + MROPE
+  fusion -49 us (32 launches), tile FA and its combine -39 us; 25's 48 copies gone. Knobs at tg128, each
+  beyond the spread: `GGML_CUDA_GDN_COLS_PER_WARP=4` -0.53%, `GGML_CUDA_DISABLE_FUSE_GDN_BETA=1` -0.45%,
+  `GGML_CUDA_DISABLE_CONCAT_ROWS=1` -0.53%. So 46, 23 and 27 still pay at plain decode.
+- Server j6 chain (Q4_K_M, 23.5k-token chat, 36 follow-ups and the edit cases): follow-up prompt time new
+  421.3 ms, old 421.7, up 1447.2, the checkpoint legacy switches 588.0. Fresh checkpoint 102.6 ms (47's
+  prefault), edit cases equal old, 0 asserts. The 53k gist prefix-hit shape: no assert, follow-ups
+  439.7 ms.
+- Q6_K with q8_0 cache: long greedy, all 7 arms equal stock (a0fc8e93). Short: new = old (3262cfa8, as on
+  b12212), sw3 = stock (eb037895). Perplexity 6.0869, equal to stock in 20/20 chunks (b12212: 6.0940).
+  A16K check: 0 lines.
+- Q6_K q8_0 bench, new vs old: pp2048 +0.70% (471.36 vs 468.13), tg128 +0.68% (25.06 vs 24.89), against
+  stock +27.1%; the GDN knob is level at this tg (25.08). Gemma 4 31B: pp2048 +1.1% (398.05 vs 393.70),
+  tg128 +0.44% (29.73 vs 29.60), 1.57x stock (18.95).
+- MTP production line (Q6_K, q8_0 cache, draft-mtp; the 4-request smoke, t/s of the three requests with
+  identical text and acceptance in every arm): new 53.18 / 48.41 / 54.39, b12212 53.89 / 49.17 / 55.40
+  (-1.3% to -1.8%), new with `GGML_CUDA_GDN_COLS_PER_WARP=4` 53.67 / 48.86 / 54.93. Acceptance is identical
+  in all arms. The census shows why: inside #31669's replay loop, 46's one-column GDN takes 30.83 us per
+  launch against 22.15 us with four columns (48 per verify step per card). 23 off changes nothing
+  (53.16 / 48.42 / 54.40). Fixed in 46 the same day (one column only without a replay, section 46): +0.91%
+  (53.56 / 48.82 / 54.90), the texts and acceptance of the four-column knob; the gap to b12212 is -0.70%
+  (upstream's replay gathers, plan item RG). Stock b12949 on the same line: 40.91 / 38.62 / 41.42, so the
+  branch is 26-33% faster there.
+- MTP outputs: in `llama-speculative-simple` the fixed branch with the stock-math set equals stock. In
+  `llama-server` with draft-mtp it does not: request 1 gets another text, request 2 the same text with
+  other acceptance (60/75 vs 61/72), with and without the fix (two runs each; stock three runs, stable).
+  Something outside the three switches changes the server's MTP path; not investigated (plan item SW3S).
+- Gemma 4 31B (gotcha 31): `GGML_A16K_CHECK=1` raw sample and a 64-token chat greedy sample equal stock and
+  the stock-math set, 0 `a16k_check` lines.
+- Memory: 218 MiB less per card than b12212 at load (15567 vs 15785 MiB), after a 2-turn chat (15795 vs
+  16013), and at the 139.5k fill (15969, b12212 16187). Deep fill: 139472-token prompt in 677.5 s
+  (205.9 t/s, as on b12212), two prefix-hit follow-ups clean.
+- Prompt cache: 6 continuations equal their cold controls, 0 asserts, save median 268.7 ms. Slot
+  save/restore round trip with the draft state: the continuation equals the reference. `--load-mode dio`:
+  same outputs as mmap; the cold load took 102.7 s at the disk's 3.0 Gbps (b12212: 87 s at 6 Gbps).
 
 ## Rebase onto d78f4255d (b12212)
 
@@ -459,10 +680,9 @@ for the numbers). Same rules as the upstream set: one commit each, a kill switch
 | 43 | sampler-prefilter-grammar | host (sampling) | yes (every request that carries `tools` with `tool_choice` auto, the coding-harness shape, where patch 13 was off; the MTP verify step doubles the gain) |
 | 44 | cublas-src0-chunk | CUDA (all archs, measured on sm_60) | only above 256 MiB of converted src0, which on these models is exactly the LM head: `ngram-mod` verify batches (default 48-64), never for MTP in a configuration that runs (it would need `--spec-draft-n-max 32`, and J5 measured that widths above 10 do not survive a decode at `-c 160000`), every all-logits pass, and Gemma 4 31B, whose tied LM head is not row-split |
 | 45 | meta-scratch-free-gen | host (meta backend, `-sm tensor`) | yes (bug fix for the gist: every graph-external set/get/memset of a tensor after a meta buffer was freed) |
-| 46 | norm-gdn-decode | CUDA (norm: all archs; GDN: pre-Volta) | yes (every scalar 1024-thread `rms_norm` launch of every model, i.e. 19's pre-add norms until 19b, and since 19b the float4 1024-thread pre-add; the qwen35 GDN kernel at 1-8 tokens per sequence: tg and MTP verify) |
+| 46 | norm-gdn-decode | CUDA (norm: all archs; GDN: pre-Volta) | yes (every scalar 1024-thread `rms_norm` launch of every model, i.e. 19's pre-add norms until 19b, and since 19b the float4 1024-thread pre-add; the qwen35 GDN kernel at decode: 1-8 tokens per sequence up to b12212 (tg and MTP verify), on b12949 1-2 tokens without a replay, i.e. tg but not MTP) |
 | 47 | state-prefault | host (common, server) | yes (hybrid/recurrent models: every context checkpoint created into a fresh buffer, i.e. every follow-up until the checkpoint list is full; every prompt-cache save). Measurable only without MTP: -15% per follow-up there, -0.5% on the MTP production line |
 | 48 | state-thp | host (common; Linux) | yes (every state buffer of 32 MiB or more: hybrid/recurrent checkpoints and prompt-cache entries; huge pages only while the kernel has free 2 MiB blocks, i.e. on the production line with `--load-mode dio`). Fresh checkpoint 105 -> 53 ms with MTP |
-| 19b | pre-add-float4 (follow-up to 19, folded into 19 at the next rebase) | CUDA | yes (every fused ADD + RMS_NORM + MUL on a row the float4 path takes: 128 per token per card on Qwen3.8-27B at decode, 128 per ubatch at pp). Bit-identical to stock's ADD + RMS_NORM+MUL; 9.12 -> 6.75 us per decode pre-add, tg +1.27% |
 
 ### 31 server-ckpt-adopt
 
@@ -1291,7 +1511,8 @@ against `p100-b11436`), which an nsys census traced to two upstream changes:
   takes 16.6 us per call on sm_60 against 11.9 us with one column (the b11436 layout, 88 registers
   against 55); for prompt batches four columns are faster (one column everywhere cost pp512 -0.8% and
   pp2048 -1.6%). The launcher is templated on the column count, and a dispatcher picks one column
-  when `n_tokens <= 8` (tg, MTP verify) on `cc < GGML_CUDA_CC_VOLTA`, upstream's four otherwise.
+  when `n_tokens <= 8` (tg, MTP verify) on `cc < GGML_CUDA_CC_VOLTA`, upstream's four otherwise
+  (b12949: only without a replay and up to 2 tokens, below).
   `GGML_CUDA_GDN_COLS_PER_WARP=1|4` overrides; 4 restores upstream's reduction order (and so stock
   output at decode), 1 the b11436 one.
 
@@ -1313,6 +1534,34 @@ Pascal, so the stock-math switch set for greedy comparisons gains `GGML_CUDA_GDN
 b12212: the no-loop variant covers the scalar 1024-thread kernels only; #29720's float4 1024-thread
 kernels keep upstream's loop (giving them the no-loop variant cost Gemma 4 0.14% tg, rebase section). The
 GDN part is unchanged.
+
+b12949: the commit also carries the no-loop launch of the float4 1024-thread pre-add (from 19b, folded into
+19 on this base; 46 introduces `grid_loop`). The kernel is templated on the data type (#32135) and the GDN
+dispatcher sees #31669's replay flag. Patch 24 is gone, so the 16.6 vs 11.9 us above was measured with a
+state gather that no longer exists. Re-measured on b12949 (Q4_K_M steady decode, state read in place): one
+column per warp 9.99 us, four columns (`GGML_CUDA_GDN_COLS_PER_WARP=4`) 11.94 us per launch, 48 launches per
+token; tg128 33.67 vs 33.49 t/s (-0.53% with the knob, the ranges of 10 runs do not overlap).
+
+Under MTP the picture turned: #31669 replays the pending tokens inside every GDN launch of a verify step,
+and there one column took 30.83 us against 22.15 with four (MTP census, Q6_K q8_0, 48 per verify step per
+card), costing the production line ~0.9%. The dispatcher was changed in the same commit (validation fix,
+2026-12-03, `~/p100-opt/b12949/REPORT-fix46.md`): one column only without a replay and for up to 2 tokens
+per sequence. Sweep on a P100, 24 heads of S_v 128 per card (Qwen3.8-27B under `-sm tensor`):
+
+| tokens per sequence | 1 | 2 | 3 | 4 | 8 |
+|---|---:|---:|---:|---:|---:|
+| no replay, real model (nsys of Q4_K_M pp1..8, us one / four columns) | 10.93 / 12.08 | 12.75 / 13.16 | 15.08 / 14.74 | 17.21 / 16.14 | 27.05 / 22.27 |
+| no replay, test-backend-ops perf (ratio of times, one / four columns) | 0.920 | 1.000 | 1.050 | 1.074 | 1.192 |
+
+With a replay (4 new tokens, 1-4 replayed, keep) one column takes 1.17-1.44x the four-column time; it wins
+only with nothing to replay, a count that lives on the device and that the launcher cannot see. 2 tokens is
+a borderline call (a tie in test-backend-ops, 3% in the model; `n_tokens <= 1` would do as well). Result:
+MTP verify GDN 48 x 21.93 us (stock 21.73); MTP production line +0.91% (requests with identical text and
+acceptance, fix x4 against the previous rule x3: 53.56 / 48.82 / 54.90 vs 53.17 / 48.29 / 54.40 t/s; same
+texts and acceptance as `GGML_CUDA_GDN_COLS_PER_WARP=4`); tg128 unchanged (Q4_K_M 33.59 vs 33.60, Q6_K q8_0
+25.09 vs 25.09), plain decode still one column (10.11 us). `test-backend-ops -o GATED_DELTA_NET` 94/94 on
+both cards, also with the override at 1 and at 4; `test-llama-archs` 3/3. Measured only for Qwen3.8-27B's
+shape: KDA, other head sizes and n_seqs > 1 get the same rule unmeasured, as before.
 
 ### 47 state-prefault
 
@@ -1341,7 +1590,8 @@ Measured on the branch build, two runs each with and without the kill switch
   111-112 ms, and the 78-token follow-ups 938 ms against 943-944 ms (-0.5%). On the Q4 line with MTP
   on, the figures were 106 against 111 ms and 512 against 517 ms.
 - **Prompt-cache saves**: no effect (save part 291.6 against 293.9 ms). The `server_prompt_cache::alloc`
-  call is kept so that both kinds of state buffer behave the same.
+  call is kept so that both kinds of state buffer behave the same. On b12949 `server_prompt_cache` lives in
+  `tools/server/server-slot-sched.cpp` (#32154), and so does that hunk.
 
 The first touch of a fresh 150 MiB buffer costs ~74 ms of page faults on this host, wherever it
 happens (CPU probe). Without MTP, a checkpoint creation waits ~70 ms for the GPU (recycled: 99 ms,
@@ -1404,9 +1654,13 @@ the guard and is for measurements only.
 
 ### 19b pre-add-float4 (follow-up to 19)
 
+Folded into 19 on b12949 (the no-loop launch of the float4 pre-add sits in 46, the `RMS_NORM_LAUNCH` helper
+call in 40; its test struct is `test_add_rms_norm_mul_ext`, next to upstream's own `test_add_rms_norm_mul`
+from #31753). What follows describes it as written.
+
 `ggml/src/ggml-cuda/norm.cu` (+45/-34), `tests/test-backend-ops.cpp` (+65). Plan item 19b, written and
-measured on 2026-11-12 (`~/p100-opt/19b/REPORT.md` on krk-lab). Its own commit after 48; fold it into 19
-at the next rebase. It ends the numerical difference that 19 had on b12212 (rebase section) and makes
+measured on 2026-11-12 (`~/p100-opt/19b/REPORT.md` on krk-lab). It was its own commit after 48 until
+b12949. It ends the numerical difference that 19 had on b12212 (rebase section) and makes
 the fused kernel faster than both the scalar pre-add and stock's pair.
 
 - Kernel: the float4 branch (`do_vec`) of `rms_norm_f32` gets 19's prologue. Each thread loads its
@@ -1529,17 +1783,17 @@ list only its definition and the call inside `ggml_backend_meta_simple_tensor_en
 | `GGML_CUDA_DISABLE_FUSE_CPY`, `GGML_CUDA_DISABLE_FUSE_L2_NORM` | 18 | kill switches |
 | `GGML_CUDA_FUSE_LOG=1|2` | 18 | log which fusion rules fired / why not |
 | `GGML_CUDA_DISABLE_FUSE_PRE_ADD` | 19 | kill switch |
-| `GGML_CUDA_PRE_ADD_SCALAR=1` | 19b | kill switch (19's pre-add back on the scalar kernel of b12212: its summation order, not bit-identical to stock) |
+| `GGML_CUDA_PRE_ADD_SCALAR=1` | 19 (from 19b) | kill switch for the float4 pre-add (19's pre-add back on the scalar kernel of b12212: its summation order, not bit-identical to stock) |
 | `GGML_CUDA_DISABLE_FUSE_ADD_UNARY_MUL` | 20 | kill switch |
-| `GGML_CUDA_DISABLE_FUSE_GDN_BETA`, `GGML_CUDA_DISABLE_FUSE_GDN_GATHER` | 23, 24 | kill switches |
+| `GGML_CUDA_DISABLE_FUSE_GDN_BETA` | 23 | kill switch (`GGML_CUDA_DISABLE_FUSE_GDN_GATHER` went with 24 on b12949) |
 | `GGML_CUDA_DISABLE_CPY_ROWS` | 26 | kill switch |
-| `GGML_CUDA_DISABLE_CONCAT_ROWS`, `GGML_CUDA_DISABLE_FUSE_CONCAT_GATHER` | 27 | kill switches |
+| `GGML_CUDA_DISABLE_CONCAT_ROWS` | 27 | kill switch (`GGML_CUDA_DISABLE_FUSE_CONCAT_GATHER` went with 27's fold on b12949) |
 | `GGML_CUDA_DISABLE_TOP_K_PARTIAL` | 28 | kill switch (not on the branch) |
 | `LLAMA_SAMPLER_PREFILTER=0` | 13, 43 | kill switch (43 has none of its own) |
 | `LLAMA_DEC_SLOTS=N` (default 4, 0 = off), `LLAMA_DEC_MAX_TOK` (default 4) | 22 | decode slots (not on the branch) |
 | `LLAMA_MTP_DRAFT_VOCAB=<file>` | 15 | enable draft vocab subset |
 | `GGML_A16_*` | 12 | Q4_1 HFMA2 kernel tuning |
-| `GGML_CUDA_DISABLE_FUSION=1` | upstream | disables all CUDA fusion, including the patched rules of 18, 19, 20, 23, 24, 27 |
+| `GGML_CUDA_DISABLE_FUSION=1` | upstream | disables all CUDA fusion, including the patched rules of 18, 19, 20, 23 (since #33087 the check sits in the callers of `ggml_cuda_try_fuse`) |
 | `LLAMA_GRAPH_REUSE_DISABLE=1` | upstream | disables graph reuse (28.9 -> 18.1 t/s tg here, -27%; pp unchanged) |
 | `LLAMA_SERVER_CKPT_LEGACY=1` | 31 | upstream checkpoint placement (3 checkpoints + 3 decodes per follow-up) |
 | `GGML_CUDA_DISABLE_MMVQ_F16_K=1` | 32, 33 | kill switch (HFMA2 K-quant matvec: Q4_K, Q5_K, IQ4_XS, Q6_K; back to the int8 path) |
@@ -1559,12 +1813,12 @@ list only its definition and the call inside `ggml_backend_meta_simple_tensor_en
 | `GGML_A16K_CHECK=1` | 41 | debug: sync after every HFMA2 K-quant launch and print the first 8 calls with a non-finite dst (tensor, type, shape, block count, first bad value, non-finite count of src1, per-block amax stats) |
 | `GGML_CUDA_CUBLAS_CHUNK_MB=N` (default 256, 0 = off) | 44 | kill switch and threshold: a converted src0 copy above N MiB is converted and multiplied in row chunks of N MiB; 0 restores the single whole-matrix copy. Values below the largest ffn weight cost pp (64 MiB -3.3%, 32 MiB -10.9% on pp2048) |
 | `GGML_CUDA_CUBLAS_CHUNK_ROWS=N`, `GGML_CUDA_CUBLAS_CHUNK_LOG=1` | 44 | test knobs: force N rows per chunk whatever the size of src0 (N=1 makes cuBLAS pick another kernel and moves results past the test tolerance); one stderr line per split call |
-| `GGML_CUDA_NORM_GRID_LOOP=1` | 46, 19b | kill switch for the norm part (upstream's channel/sample grid-stride loop in every scalar 1024-thread `rms_norm_f32` launch and, since 19b, in the float4 1024-thread pre-add; the other float4 kernels of #29720 always loop, as upstream) |
-| `GGML_CUDA_GDN_COLS_PER_WARP=1|4` | 46 | GDN state columns per warp for every launch; unset = 1 at `n_tokens <= 8` on pre-Volta, else 4 (upstream). 4 = kill switch and the stock reduction order |
+| `GGML_CUDA_NORM_GRID_LOOP=1` | 46 | kill switch for the norm part (upstream's channel/sample grid-stride loop in every scalar 1024-thread `rms_norm_f32` launch and, since 19b, in the float4 1024-thread pre-add; the other float4 kernels of #29720 always loop, as upstream) |
+| `GGML_CUDA_GDN_COLS_PER_WARP=1|4` | 46 | GDN state columns per warp for every launch; unset = 1 on pre-Volta at `n_tokens <= 2` without a replay (b12212: `n_tokens <= 8`), else 4 (upstream). 4 = kill switch and the stock reduction order |
 | `LLAMA_STATE_PREFAULT=0|1|2` | 47, 48 | prefault of grown state buffers: 0 = none (upstream since #30137), 1 = memset (patch 47), 2 = `MADV_POPULATE_WRITE` (default since 48) |
 | `LLAMA_STATE_THP=0|1|2` | 48 | state buffers of 32 MiB or more: 0 = `std::allocator` (kill switch; with `LLAMA_STATE_PREFAULT=1` = patch 47), 1 = 2 MiB-aligned mapping, `MADV_HUGEPAGE` while `/proc/buddyinfo` has free 2 MiB blocks (default), 2 = without that guard (measurement only: compaction stalls) |
 
-No kill switch: 01, 02, 04, 05, 10, 11, 14, 16, 17, 21, 25, 29, 30, 45 (and the MoE-only 07).
+No kill switch: 01, 02, 04, 05, 10, 11, 14, 16, 17, 21, 29, 30, 45 (and the MoE-only 07).
 To bisect one of those, build with the commit dropped (`git rebase -i` or
 `git revert`). 21 is a scheduler patch (`ggml-backend.cpp`, lazy `ggml_backend_sched_reset`)
 next to where the meta backend crash lived; it was on the branch for the 89k validation run
@@ -1633,9 +1887,16 @@ For each conflicting commit decide:
 2. **Moved** - resolve, keep the commit, note anything non-obvious in the patch section above.
 3. **Rewritten upstream** (like 09) - reimplement on the new structure or drop.
 
-Folding a follow-up into its patch (19b into 19 on the next rebase): `git rebase -i` on the new branch,
-move the follow-up commit right after its patch and mark it `fixup`, then check that every commit of
-the norm group still compiles on its own.
+Folding a follow-up into its patch (done for 19b on b12949): after the plain rebase, a second
+`git rebase -i` with `GIT_SEQUENCE_EDITOR` set to a sed script (there is no interactive editor in the
+agent sessions) that moves the follow-up right after its patch as `fixup`, plus an `exec git commit --amend`
+for the message. Hunks of the follow-up that extend code a later commit introduces move into that commit.
+`git diff <tip before the fold> <tip after>` must be empty, and every commit of the group must still
+compile on its own.
+
+Since #33087 (b12949) the CUDA fusion rules live in `ggml/src/ggml-cuda/fusion.cu`. A patch hunk that
+merges clean into what is left of `ggml-cuda.cu` can be dead code: grep both files for every patched rule
+after a rebase.
 
 Then update the "Base:" line and the status table, and run the test checklist. Also check
 whether upstream retuned values a patch overrides (02, 05, 07, 08 change constants that
@@ -1652,8 +1913,8 @@ git format-patch --no-numbered --zero-commit -o patches/ <base>..p100-b<build>
 ```sh
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/bin/test-backend-ops                       # b12212: 19709 tests per card with 19b (19680 before), 0 failures (b11682: 18535)
-./build/bin/test-llama-archs                       # every arch through -sm tensor on the GPUs (meta backend); b12212: 570 cases, Gemma 4 included
+./build/bin/test-backend-ops                       # b12949: 22438 tests per card, 0 failures (b12212: 19709 with 19b)
+./build/bin/test-llama-archs                       # every arch through -sm tensor on the GPUs (meta backend); b12949: 604 cases (b12212: 570)
 ./build/bin/llama-bench -m <model> -ngl 99 -sm tensor -p 512 -n 64   # compare with stock master
 ~/p100-opt/c2/check6.sh                            # GQA 6 tile path of 36/38 (no test-backend-ops case)
 ```
@@ -1676,10 +1937,11 @@ rebuilds if that needs pinning down.
 
 Output vs. stock: the patches that change numbers are 12 (Q4_1 weights, n >= 2), 15 (off
 unless `LLAMA_MTP_DRAFT_VOCAB` is set), 19 (on b12212 only until 19b: the pre-add norms kept the scalar
-summation order where stock's ADD + RMS_NORM+MUL runs #29720's float4 path; bit-identical since 19b), 32/33 (every Q4_K, Q5_K,
+summation order where stock's ADD + RMS_NORM+MUL runs #29720's float4 path; bit-identical since 19b, which
+is part of 19 since b12949), 32/33 (every Q4_K, Q5_K,
 Q6_K matvec at decode widths 1-8, on by default), 36 (flash-attention summation order on long
 prompts, seen on b11436 after ~75 tokens of a 22k-token prompt; on b11682 the branch defaults equal
-stock on that prompt) and 46 (GDN reduction order at 1-8 tokens on Pascal). Run the greedy comparison
+stock on that prompt) and 46 (GDN reduction order at 1-2 tokens without a replay on Pascal; 1-8 tokens up to b12212). Run the greedy comparison
 (`--temp 0 --seed 1`, same prompt, this build vs a stock build of the same base commit) with
 `GGML_CUDA_DISABLE_MMVQ_F16_K=1 GGML_CUDA_FATTN_TILE_LEGACY=1 GGML_CUDA_GDN_COLS_PER_WARP=4` (the third
 one since patch 46; from b12212 until 19b also `GGML_CUDA_DISABLE_FUSE_PRE_ADD=1`): with the switches
@@ -2061,3 +2323,18 @@ on `qwen35` that the kill switches above do not explain points here first.
   incrementally (56 s, 0 warnings; no new fallback directory: `GGML_CUDA_PRE_ADD_SCALAR=1` is the old
   binary's behaviour). Smoke: pp512 262.69, tg64 33.04 t/s (before: 262.68 / 32.72), sensible text, no
   `a16k_check`. Not started serving.
+- 2026-12-03: rebased onto `ee4671584` (tag b12949, 737 upstream commits) as `p100-b12949`; 19b folded into
+  19; 24 and 25 dropped, 27 cut to its per-row concat (see "Rebase onto ee4671584 (b12949)"). Built on
+  krk-lab (`~/p100-opt/b12949/build`): 0 warnings; every commit of the norm and fusion groups and every other
+  resolved commit compiled on its own. `test-backend-ops` 22438/22438 on both cards, `test-llama-archs`
+  604/604. GPU validation with the models (Opus agent, `~/p100-opt/b12949/REPORT.md`; the models read
+  from the failing data SSD at 3.0 Gbps under a stop-on-any-new-disk-line rule, one stop at 11:19 for
+  readahead errors of the first read, then clean): all PASS, details in the rebase section. Against
+  `p100-b12212`: tg128 +1.14% (Q4_K_M), +1.06% at depth 16384, +0.68% (Q6_K q8_0), Gemma 4 +0.44%, pp
+  +0.2% to +1.1%; perplexity equal to stock in every chunk (Q4_K_M 6.0681, Q6_K q8_0 6.0869); 218 MiB less
+  per card. The census confirmed the drops: no per-layer state gather at steady decode, 0 snapshot copies.
+  The MTP production line came out 1.6% below b12212: 46's one-column GDN lost inside #31669's replay loop.
+  Fixed in 46 the same day (a second Opus agent, `~/p100-opt/b12949/REPORT-fix46.md`): one column only
+  without a replay and up to 2 tokens; MTP line +0.91%, now -0.70% against b12212 (plan item RG), tg
+  unchanged. Open: with the stock-math set the server's MTP path does not reproduce stock (plan item
+  SW3S).

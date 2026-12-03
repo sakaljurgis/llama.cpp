@@ -1,11 +1,11 @@
 # P100 quick reference (2x Tesla P100 on krk-lab)
 
-Branch `p100-b12212` = upstream master at d78f4255d (tag b12212) + the shinbunbun P100 patch set
-(01-30, four dropped as superseded) + the philpax meta-backend gist + local patches `p100x` 31-48 and 19b.
-Measured on the box against a stock build of the same base: Qwen3.8-27B UD-Q4_K_M tg 33.30 vs 22.94 t/s
-(1.45x, with 19b), pp2048 470 vs 462 t/s at `-ub 2048`; Gemma 4 31B UD-Q4_K_XL tg 29.6 vs 18.9 t/s (1.57x); MTP
-chat on the production line 44-55 t/s. The previous branch `p100-b11682` is kept unchanged as the
-fallback.
+Branch `p100-b12949` = upstream master at ee4671584 (tag b12949) + the shinbunbun P100 patch set
+(01-30; 03, 06, 08, 24 and 25 dropped as superseded, 09, 22 and 28 deferred) + the philpax meta-backend
+gist + local patches `p100x` 31-48. Measured on the box against a stock build of the same base:
+Qwen3.8-27B UD-Q4_K_M tg 33.67 vs 23.19 t/s (1.45x), pp2048 472 vs 465 t/s at `-ub 2048`; Gemma 4 31B
+UD-Q4_K_XL tg 29.7 vs 19.0 t/s (1.57x); MTP chat on the production line 43-55 t/s (stock 30-41). The
+previous branch `p100-b12212` is kept unchanged as the fallback.
 
 Docs: `P100-PATCHES.md` (what every patch does, knobs, rebase recipe, test checklist),
 `P100-OPTIMIZATION-PLAN.md` (measurements; section 0.1 machines and paths, section 7 the recommended
@@ -17,9 +17,9 @@ production configuration, section 5 the gotchas, roadmap "Deferred code items" f
 ```sh
 cd /home/krk/llama.cpp
 git status                                     # clean first; stash or commit anything local
-git fetch origin p100-b12212:p100-b12212       # origin = github.com/sakaljurgis/llama.cpp (https)
-git switch p100-b12212
-mv build build-p100-b11682                     # keep the old binaries as a fallback
+git fetch origin p100-b12949:p100-b12949       # origin = github.com/sakaljurgis/llama.cpp (https)
+git switch p100-b12949
+mv build build-p100-b12212                     # keep the old binaries as a fallback
 export PATH=/usr/local/cuda/bin:$PATH LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 -DGGML_CUDA_NCCL=ON -DLLAMA_OPENSSL=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release -j14
@@ -27,7 +27,7 @@ cmake --build build --config Release -j14
 
 Same flags as `~/llama-build.txt` plus an explicit Release. cmake 3.22 needs the explicit arch 60
 (no `native`). NCCL is required (`libnccl-dev` is installed). About 10-15 minutes at `-j14`.
-Fallback at any time: `mv build build-p100-b12212 && mv build-p100-b11682 build`.
+Fallback at any time: `mv build build-p100-b12949 && mv build-p100-b12212 build`.
 
 ## 2. Smoke test before serving (5 minutes)
 
@@ -40,7 +40,7 @@ GGML_A16K_CHECK=1 ./build/bin/llama-completion -m $M -p "Hello, who are you?" -n
     -ngl 99 -sm tensor -fa on -c 4096 --temp 0 -s 1
 ```
 
-Expected: tg64 about 33.0 t/s and pp512 about 262 t/s (the production build with 19b on 2026-11-12: 33.04 and 262.69; 32.71 and 262.56 before), sensible text, and no `a16k_check:` line on stderr (that line means a
+Expected: tg64 about 33.3 t/s and pp512 about 263 t/s (validation bench of b12949 on 2026-12-03: tg128 33.6, pp512 263.0; the b12212 production build gave tg64 33.04 and pp512 262.69), sensible text, and no `a16k_check:` line on stderr (that line means a
 non-finite matvec output). `llama-completion` needs `-c 4096` or it takes the 262k training context
 and runs out of memory. The pp512 number here is at `-ub 512` and is not the production pp figure.
 `NCCL_P2P_LEVEL=SYS` matters here: on 2026-10-06 the production build gave pp512 256.6 t/s with it and
@@ -57,11 +57,14 @@ step 1, so nothing in it has to change for the update. As read on 2026-10-15 (ed
 validated on this branch on 2026-10-15 (plan item C9):
 
 - It works: a 139k-token chat plus near-exact prefix-hit follow-ups, no crash; greedy output matches
-  stock with the stock-math switches of section 4 (checked again on b12212); perplexity equals stock
-  since 19b (2026-11-12: 6.0940, logits byte-identical; before that patch 19's summation order gave 6.0782).
+  stock with the stock-math switches of section 4 (checked again on b12949 with `llama-completion` and
+  `llama-speculative-simple`; the server's MTP path does not reproduce stock with them, plan item SW3S);
+  perplexity equals stock in every chunk (b12949: 6.0869; b12212 since 19b: 6.0940; before that patch 19's
+  summation order gave 6.0782).
   `-sm tensor` does take quantized KV (upstream #23792); older notes here said otherwise.
-- It is at the memory wall: 16187 of 16269 MiB per card at peak (b12212; 16181 on b11682). Do not raise `-c`: 147500 still runs,
-  150000 loads and then kills the server on its first request. Keep MTP width 3 (width 1 is slower).
+- It is at the memory wall: 15969 of 16269 MiB per card at peak at a 139.5k fill (b12949; b12212: 16187, b11682: 16181).
+  Do not raise `-c` untested: on b12212 147500 still ran and 150000 loaded and then killed the server on its first
+  request (b12949 frees 218 MiB per card, a larger `-c` has not been tried). Keep MTP width 3 (width 1 is slower).
 - q8_0 KV costs nothing on prompt processing and 1% / 5% / 11% of MTP generation at depth 0 / 32k /
   100k against F16 KV, which on Q6_K fits only `-c 100000`. Q4_K_M with F16 KV at `-c 160000` is
   22-35% faster than option A and holds more context; the quality difference is the open item QL1.
@@ -70,6 +73,13 @@ Stale comment lines in the script: draft width 4 and `ngram-mod` were measured a
 Do not add `-ctkd q8_0 -ctvd q8_0` (MTP draft KV in q8_0): on b11682 it loads with 482 MiB more per card
 and kills the server on its first request at `-c 145000`.
 
+What b12949 changes at the serving level: MTP no longer rolls the recurrent states back after a rejected
+draft; the GDN replays the kept tokens instead (#31669), and the states are read and written in place
+(#28841/#30139). The branch takes 218 MiB less per card than on b12212. The MTP line is 0.7% slower than on b12212, most likely because
+the replay gathers its pending inputs with 4 launches per layer (plan item RG). The server's prompt cache and slot
+scheduling moved to `server-slot-sched.cpp` (#32154); #33373 skips the re-verify on a checkpoint replay at
+temperature 0. Checked on this line on b12949: the slot save/restore round trip (with the draft state), the
+prompt-cache continuations against cold controls, a 139.5k fill, and `--load-mode dio`.
 What b12212 changes at the serving level: context checkpoints are shared with the prompt cache
 (#30137) instead of copied, and #30541 fixes the state copy sizes for quantized KV caches (this line's
 q8_0 slot save/restore and prompt cache). Checked on this line on b12212: a slot save/restore round
@@ -122,7 +132,7 @@ anything looks off, serve with that variable set (costs ~8% tg) and note it.
 | attention wrong at long context | `GGML_CUDA_FATTN_TILE_LEGACY=1` (patches 36/38 off) |
 | follow-up requests misbehave | `LLAMA_SERVER_CKPT_LEGACY=1`, `LLAMA_SERVER_CKPT_SAVE_LEGACY=1` (patches 31/37 off), `LLAMA_STATE_THP=0 LLAMA_STATE_PREFAULT=1` (patch 48 off, back to 47), `LLAMA_STATE_PREFAULT=0` (no prefault at all) |
 | abort inside cuBLAS on a wide batch | `GGML_CUDA_CUBLAS_CHUNK_MB=0` (patch 44 off) or a smaller value |
-| norm or delta-net (qwen35) suspicion at decode | `GGML_CUDA_PRE_ADD_SCALAR=1` (19b off), `GGML_CUDA_NORM_GRID_LOOP=1`, `GGML_CUDA_GDN_COLS_PER_WARP=4` (patch 46 off) |
+| norm or delta-net (qwen35) suspicion at decode | `GGML_CUDA_PRE_ADD_SCALAR=1` (19's float4 pre-add off, formerly 19b), `GGML_CUDA_NORM_GRID_LOOP=1`, `GGML_CUDA_GDN_COLS_PER_WARP=4` (patch 46 off) |
 | sampler oddities with grammars or tools | `LLAMA_SAMPLER_PREFILTER=0` |
 | any fusion suspicion | `GGML_CUDA_DISABLE_FUSION=1` (all CUDA fusion rules, upstream and patched) |
 | the meta-backend assert returns | `LLAMA_GRAPH_REUSE_DISABLE=1` (escape hatch only: -27% tg) |
@@ -130,8 +140,8 @@ anything looks off, serve with that variable set (costs ~8% tg) and note it.
 ## 6. Updating to a newer upstream
 
 `P100-PATCHES.md`, "Updating to a new upstream": the branch is a linear series, so it is one
-`git rebase` onto the new master, then the test checklist there. Fold 19b into 19 there (`fixup`). Rebase patches 17/19/40/42 as a
-group (one kernel); 23/24 sit in `ggml_cuda_try_fuse`, which upstream reworks now and then. After
+`git rebase` onto the new master, then the test checklist there. Rebase patches 17/19/40/42 as a
+group (one kernel); 23 sits in `ggml_cuda_try_fuse` (in `fusion.cu` since b12949), which upstream reworks now and then. After
 every rebase check the `launch_fattn` call of patch 36 against upstream's parameter list (b11436 added
 `use_sparse` in front of `warp_size` and a clean merge compiled into a wrong call), and run
 `test-llama-archs` several times (patch 45's bug crashed only some runs). Clean merges can still be
@@ -139,7 +149,12 @@ wrong: on b11682 patch 24's state gather merged clean onto a GDN kernel with a n
 read the wrong rows, so read the patched GDN and norm kernels against upstream's changes. On b12212
 #29720 rewrote `rms_norm_f32` (a float4 path next to the scalar one), and #30137 made checkpoints shared
 `shared_ptr<const ...>`: patch 31/37 hunks merged clean and did not compile, so read `create_checkpoint`
-against the checkpoint type after every rebase.
+against the checkpoint type after every rebase. On b12949 #33087 moved all CUDA fusion rules into
+`fusion.cu` (hunks of 18-27 that merge clean into `ggml-cuda.cu` are dead code), #32135 templated
+`rms_norm_f32` on the data type, #28841/#30139 read the recurrent states in place (24/25 dropped), and
+#32983 added a single-device split axis to the meta backend whose new lookups broke the gist's grep
+rule: run that grep after every rebase. Measure the MTP production line, not only llama-bench: on b12949
+patch 46's one-column GDN was faster at tg and 0.9% slower inside upstream's new MTP replay loop.
 
 ## 7. What is left
 
@@ -147,8 +162,8 @@ Next: the next upstream rebase, when it is worth one. Parked: QL1 (plan
 "Final" table), answer quality of option A against C (both with MTP, coding through an agent harness);
 it decides between the options of plan section 7.
 
-Plan roadmap "Deferred code items": E2 (0.4% tg), D4 (0.4%), the delta-net conv chain (0.8%), F9
-(unverified), and from b12212 the MTP conv-snapshot index chain (0.3% MTP),
-the Q3_K matvec at 2-8 columns and a background prefault of the next checkpoint buffer (THP3, ~23 ms per
+Plan roadmap "Deferred code items": D4 (0.4%), the delta-net conv chain (smaller since b12949), F9
+(unverified), from b12949 the MTP replay gathers (RG, up to ~1% MTP) and the stock-math check of the
+server's MTP path (SW3S), the Q3_K matvec at 2-8 columns and a background prefault of the next checkpoint buffer (THP3, ~23 ms per
 fresh checkpoint on top of patch 48), and the Tier 3 research items (C7 is now quantized-KV attention speed only). Everything above 1% that remains sits inside the matvec
 kernels and NCCL. Rejected with numbers so nobody repeats them: B2, E7, E8, G2/G3, F5, C3, C4.
