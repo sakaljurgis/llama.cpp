@@ -50,7 +50,23 @@ and runs out of memory. The pp512 number here is at `-ub 512` and is not the pro
 
 ## 3. Serve
 
-`~/llama-serve.sh` points at `/home/krk/llama.cpp/build/bin/llama`, which is the new build after
+Since 2026-12-04 (user's request) `~/llama-serve.sh` passes `--models-preset /home/krk/llama-models.ini` and keeps
+only the flags shared by every model on its command line: `--split-mode tensor -ngl 99 --parallel 1 -fa on -b 2048
+--jinja --reasoning-format deepseek --no-mmproj-offload --load-mode dio`. Command-line flags override the presets, so
+anything a model may change stays out of the script.
+- The INI's `[*]` section holds the old shared values: `-c 145000`, `--cache-ram 16384`, q8_0 KV, `-ub 2048`, and
+  `--lazy-mode off`.
+- Model sections hold the rest. Qwen3.8-27B gets the chat-template file and MTP; Qwen4-35B-A3B gets section 3a's
+  values.
+- MTP (`spec-type = draft-mtp`) only goes in sections of models with an MTP head (`blk.N.nextn.*`; on krk-lab
+  Qwen3.8-27B and Qwen4-35B-A3B). On any other model the server fails to load ("failed to create MTP context").
+- Section names are the router's model names (`LLAMA_CACHE=/mnt/hdd/gguf llama-cli --cache-list`, e.g.
+  `unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M`).
+- Check a change without loading a model: start the script's command on another port and read each model's merged
+  arguments from `GET /models` (`status.args`).
+- Old script: `~/llama-serve.sh.bak-2026-12-04`.
+
+The rest of this section describes the Qwen3.8 line as it was before. `~/llama-serve.sh` points at `/home/krk/llama.cpp/build/bin/llama`, which is the new build after
 step 1, so nothing in it has to change for the update. As read on 2026-10-15 (edited by the user on
 2026-10-07) it runs `llama serve` (router, `--models-dir`) with `NCCL_P2P_LEVEL=SYS --split-mode tensor
 -fa on -b 2048 -ub 2048 -c 145000 --parallel 1 --cache-ram 16384 --jinja --chat-template-file
@@ -125,27 +141,49 @@ governor and C-states. Do not set compute mode EXCLUSIVE_PROCESS: the router run
 
 ## 3a. Qwen4-35B-A3B (UD-Q4_K_M), the line found on 2026-12-04
 
-Plan item Q4B (`~/p100-opt/q4b/REPORT.md`, `~/p100-opt/p49/REPORT.md` on krk-lab). Needs a build with patch 49:
-without it `-sm tensor` with MTP aborts at the second request. Model: `-m` on the `-00001-of-00002.gguf` of the
-`UD-Q4_K_M` folder; the second file (the 11.5 GB engram table) is picked up automatically.
+Plan items Q4B and KVC (`~/p100-opt/q4b/REPORT.md`, `p49/REPORT.md`, `kvc/REPORT.md` on krk-lab). Needs a build with
+patch 49: without it `-sm tensor` with MTP aborts at the second request. Model: `-m` on the `-00001-of-00002.gguf` of
+the `UD-Q4_K_M` folder (router name `unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M`); the second file (the 11.5 GB engram table)
+is picked up automatically. In `~/llama-models.ini` since 2026-12-04:
 
 ```
--sm tensor -ngl 99 -fa on -b 2048 -ub 2048 -c 98304 --parallel 1 --jinja --reasoning-format deepseek
---spec-type draft-mtp --draft-p-min 0 --load-mode dio --lazy-mode off --cache-ram 8192
+-sm tensor -ngl 99 -fa on -b 2048 -ub 1024 -c 186368 -ctk q8_0 -ctv q8_0 --parallel 1 --jinja
+--reasoning-format deepseek --spec-type draft-mtp --draft-p-min 0 --load-mode dio --lazy-mode off --cache-ram 8192
 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
 ```
+
+- Context (KVC): at 186368 the line held a 171549-token fill (92%) at 393 t/s. The needle at 10% depth was
+  exact. Follow-ups and a RAM-cache restore were OK. MTP decode at 172k depth: 37.9 t/s. Peak 15839 MiB per card,
+  430 MiB free. MemAvailable 17.8 GB after load and 13.4 GB at the lowest, with the 3.2 GB full-context state cached.
+- Alternatives, verified:
+  - F16 KV at `-ub 1024`: `-c 153600`, peak 15949 MiB, 320 free.
+  - F16 at `-ub 2048`: about 105k.
+- `-ub 1024` costs 4.2% prompt speed against 2048 (pp16384 1002 vs 1046 t/s). It halves the compute buffers, and the
+  CUDA pool grows ~280 MiB at the first long prompt instead of ~525. `-ub 512` costs 13.8%.
+- q8_0 against F16:
+  - Prompt speed is equal; MTP decode is 1-4% slower at the same depth.
+  - Quality was not measurably different. Needles at 25/50/90% of 90k: 3/3 for both. A 5-fact needle prompt:
+    the same wrong answer for both. A long-document answer: equivalent.
+  - Per-token forced NLL at 4-88k depth: −0.1% (−3.0..+2.8) at equal `-ub`. Changing only `-ub` on F16 moves it by
+    as much, so this metric cannot separate them.
+  - The MTP draft KV stays F16: no `-ctkd`.
+- Each 1k tokens of context costs about 19 MiB per card with q8_0 and 23 with F16 at `-ub 1024`. That is about twice
+  what `llama-fit-params` reports: the indexer K cache is copied to both cards, the compute buffers grow with
+  context, and q8_0 adds an F16 conversion buffer.
 
 - `--lazy-mode off` matters on this box: the default (`auto`) leaves tensors over 4 GiB on disk and reads their
   rows on demand, which for the engram table means reads from the failing data SSD on every token. With `dio` and
   lazy off the table is loaded into RAM once (10986.57 MiB CPU buffer) and the disk is not read while generating.
   `-ot per_layer_token_embd=CPU` is not needed (the table already goes to the CPU), and neither is a chat-template
   file (the GGUF's own works; `enable_thinking` is the kwarg).
-- Memory: 15243 MiB per card after load, peak 15769 at an 88k fill (615 MiB free). The largest `-c` is about 110k;
-  the CUDA pool grows ~0.5 GB per card at the first long prompt whatever `-c` is. Host: MemAvailable 17.6 GB after
-  load, 12.3 GB at the lowest with an 88k state in the prompt cache. `--cache-ram 8192`, not 16384: the table and
-  the process take ~12.3 GB of the 31.
+- Host RAM: `--cache-ram 8192`, not 16384, because the table and the process take ~12.3 GB of the 31. The cache
+  holds one full-context state plus small ones. The worst case (8 GiB cache plus 32 checkpoints of 70 MiB) leaves
+  ~7.4 GB free.
+- Prompt-cache reuse on this hybrid model happens only at the stored checkpoints: the prompt start, end − 2048,
+  and the end. Two prompts that differ in the middle are reprocessed from the start.
 - Speed: a 22k-token prompt at 856 t/s, MTP chat 45-89 t/s depending on the request; without MTP tg 46 t/s.
-  `--spec-draft-n-max 2` gave the same text and +10% on average (6 of 7 requests faster); not yet tested with a fill.
+  `--spec-draft-n-max 2` gave the same text and +10% on average (6 of 7 requests faster); not yet tested with a fill
+  (plan item NM2).
 - Fallback without patch 49: `-sm layer -ts 23,19` with MTP (prompt 578 t/s, MTP decode ~10% slower) or
   `-sm tensor` without MTP.
 - Each cold start reads ~35 GB from the data SSD (~2.5 minutes at its current 3.0 Gbps link).
