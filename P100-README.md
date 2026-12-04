@@ -2,11 +2,12 @@
 
 Branch `p100-b12974` = upstream master at 72a780e6a (tag b12974) + the shinbunbun P100 patch set
 (01-30; 03, 04, 06, 08, 24 and 25 dropped as superseded, 09, 22 and 28 deferred) + the philpax meta-backend
-gist + local patches `p100x` 31-48. Measured on the box against a stock build of the same base (b12949;
+gist + local patches `p100x` 31-50. Measured on the box against a stock build of the same base (b12949;
 b12974 is level with it on the Q6_K production line): Qwen3.8-27B UD-Q4_K_M tg 33.67 vs 23.19 t/s (1.45x),
 pp2048 472 vs 465 t/s at `-ub 2048`; Gemma 4 31B UD-Q4_K_XL tg 29.7 vs 19.0 t/s (1.57x); MTP chat on the
-production line 43-55 t/s (stock 30-41). b12974 brings Qwen4-35B-A3B support (#33626), not yet run on the
-branch. The previous branch `p100-b12949` is kept unchanged as the fallback.
+production line 43-55 t/s (stock 30-41). b12974 brings Qwen4-35B-A3B support (#33626): brought up on
+2026-12-04 (section 3a), perplexity equal to stock, tg128 +2.2% and MTP chat 14-22% faster than stock with
+identical output. The previous branch `p100-b12949` is kept unchanged as the fallback; it cannot load Qwen4.
 
 Docs: `P100-PATCHES.md` (what every patch does, knobs, rebase recipe, test checklist),
 `P100-OPTIMIZATION-PLAN.md` (measurements; section 0.1 machines and paths, section 7 the recommended
@@ -122,14 +123,43 @@ No GPU or host state changes are needed or useful: no power limit (tg draws ~155
 flat down to a 175 W cap; only pp is clipped), persistence mode is a no-op on this host, stock
 governor and C-states. Do not set compute mode EXCLUSIVE_PROCESS: the router runs one child per model.
 
+## 3a. Qwen4-35B-A3B (UD-Q4_K_M), the line found on 2026-12-04
+
+Plan item Q4B (`~/p100-opt/q4b/REPORT.md`, `~/p100-opt/p49/REPORT.md` on krk-lab). Needs a build with patch 49:
+without it `-sm tensor` with MTP aborts at the second request. Model: `-m` on the `-00001-of-00002.gguf` of the
+`UD-Q4_K_M` folder; the second file (the 11.5 GB engram table) is picked up automatically.
+
+```
+-sm tensor -ngl 99 -fa on -b 2048 -ub 2048 -c 98304 --parallel 1 --jinja --reasoning-format deepseek
+--spec-type draft-mtp --draft-p-min 0 --load-mode dio --lazy-mode off --cache-ram 8192
+--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
+```
+
+- `--lazy-mode off` matters on this box: the default (`auto`) leaves tensors over 4 GiB on disk and reads their
+  rows on demand, which for the engram table means reads from the failing data SSD on every token. With `dio` and
+  lazy off the table is loaded into RAM once (10986.57 MiB CPU buffer) and the disk is not read while generating.
+  `-ot per_layer_token_embd=CPU` is not needed (the table already goes to the CPU), and neither is a chat-template
+  file (the GGUF's own works; `enable_thinking` is the kwarg).
+- Memory: 15243 MiB per card after load, peak 15769 at an 88k fill (615 MiB free). The largest `-c` is about 110k;
+  the CUDA pool grows ~0.5 GB per card at the first long prompt whatever `-c` is. Host: MemAvailable 17.6 GB after
+  load, 12.3 GB at the lowest with an 88k state in the prompt cache. `--cache-ram 8192`, not 16384: the table and
+  the process take ~12.3 GB of the 31.
+- Speed: a 22k-token prompt at 856 t/s, MTP chat 45-89 t/s depending on the request; without MTP tg 46 t/s.
+  `--spec-draft-n-max 2` gave the same text and +10% on average (6 of 7 requests faster); not yet tested with a fill.
+- Fallback without patch 49: `-sm layer -ts 23,19` with MTP (prompt 578 t/s, MTP decode ~10% slower) or
+  `-sm tensor` without MTP.
+- Each cold start reads ~35 GB from the data SSD (~2.5 minutes at its current 3.0 Gbps link).
+
 ## 4. New model checklist
 
 Before serving a GGUF the branch has not run (plan gotcha 31): run the `GGML_A16K_CHECK=1` sample from
 step 2 with that model (`--jinja` instead of `-no-cnv` for chat models with a strict template), then
 compare a greedy chat reply against the same command with `GGML_CUDA_DISABLE_MMVQ_F16_K=1
-GGML_CUDA_FATTN_TILE_LEGACY=1 GGML_CUDA_GDN_COLS_PER_WARP=4 GGML_CUDA_MMVQ_MAX_COLS_SM60=8` (stock math; since 19b
-without `GGML_CUDA_DISABLE_FUSE_PRE_ADD=1`; the fourth switch since 2026-12-04, because a short chat prompt is a
-batch of 9-64 tokens, which patch 35 runs on chunked MMVQ where stock dequantizes for cuBLAS). The two replies should read the same; byte-identical is not required (F16 accumulation). If
+GGML_CUDA_FATTN_TILE_LEGACY=1 GGML_CUDA_GDN_COLS_PER_WARP=4 GGML_CUDA_MMVQ_MAX_COLS_SM60=8
+GGML_CUDA_MMVF_PASCAL_LEGACY=1` (stock math; since 19b without `GGML_CUDA_DISABLE_FUSE_PRE_ADD=1`; the fourth switch
+since 2026-12-04, because a short chat prompt is a batch of 9-64 tokens, which patch 35 runs on chunked MMVQ where
+stock dequantizes for cuBLAS; the fifth since the same day, for patch 05's F32 matmuls of 4-8 columns, which a MoE
+router meets in MTP verify and in the server's 4-token prompt tail). The two replies should read the same; byte-identical is not required (F16 accumulation). If
 anything looks off, serve with that variable set (costs ~8% tg) and note it.
 
 ## 5. Kill switches worth knowing (full table in P100-PATCHES.md, "Runtime knobs")
@@ -144,6 +174,7 @@ anything looks off, serve with that variable set (costs ~8% tg) and note it.
 | sampler oddities with grammars or tools | `LLAMA_SAMPLER_PREFILTER=0` |
 | any fusion suspicion | `GGML_CUDA_DISABLE_FUSION=1` (all CUDA fusion rules, upstream and patched) |
 | the meta-backend assert returns | `LLAMA_GRAPH_REUSE_DISABLE=1` (escape hatch only: -27% tg) |
+| MoE output differs from stock at small batches | `GGML_CUDA_MMVF_PASCAL_LEGACY=1` (patch 05 off, via 50) |
 
 ## 6. Updating to a newer upstream
 
@@ -168,10 +199,10 @@ patch does, compare the bounds too (upstream stops at ne0 128, 04 went to 255).
 
 ## 7. What is left
 
-Next: the Qwen4-35B-A3B bring-up (plan item Q4B): the section 4 checklist, a comparison with stock,
-whether MTP works with `-sm tensor` (upstream's test skips it because the meta backend aborts there), and
-production flags that fit the 31 GB of host RAM with the 11.5 GB engram table on the CPU. Then a census on
-that model and a re-plan (RG and the MoE patch 09 wait for it). Small: CW (patch 04's bound). Parked: QL1 (plan
+Next: the re-plan for Qwen4-35B-A3B (plan item Q4P) from the census of 2026-12-04: per MTP step and card the dense
+Q8_0 matvec at 4 columns takes 27%, the MoE matvecs ~23%, the draft head's 1-column LM head 6%, and the host and
+launch time ~20% (about 3100 launches per step). Also open: `--spec-draft-n-max 2` with a fill (plan item NM2).
+Small: CW (patch 04's bound). Parked: QL1 (plan
 "Final" table), answer quality of option A against C (both with MTP, coding through an agent harness);
 it decides between the options of plan section 7.
 

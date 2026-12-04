@@ -5,7 +5,8 @@ meta-backend fix for `-sm tensor`. It is a private fork branch, not meant for up
 
 Target machine: 2x Tesla P100-PCIE-16GB, CUDA 12.x (CUDA 13 dropped Pascal), `-sm tensor`.
 Models in use: Qwen3.8-27B (arch `qwen35`, Q4_K_M / Q6_K), planned Gemma-4 31B (Q4_K_M / Q4_K_XL) and
-Qwen4-35B-A3B (arch `qwen4exp`, MoE, UD-Q4_K_M; the reason for the b12974 rebase, not yet run on the branch).
+Qwen4-35B-A3B (arch `qwen4exp`, MoE, UD-Q4_K_M; the reason for the b12974 rebase, brought up on 2026-12-04, plan
+item Q4B).
 
 ## Sources
 
@@ -47,7 +48,7 @@ models listed above; inert patches are kept to stay close to the upstream patch 
 | 01 | vmad-dp4a-sm60 | sm_60 | clean | yes (all quantized matvec) |
 | 02 | mmvq-rows-per-block-sm60 | pre-Turing | moved (b12212, #30517); moved (b12949, #25479 PASCAL_DP4A table, #31268 ORIN table) | yes |
 | 04 | concat-non-cont-flat | CUDA | moved (b12949, #33006: context only); **dropped** (b12974, superseded by #33389: upstream's flat kernel, up to ne0 128 where 04 went to 255, see the rebase section) | - |
-| 05 | mmvf-f32-pascal | pre-Turing | clean | yes (batch 2-8 F32 matvec) |
+| 05 | mmvf-f32-pascal | pre-Turing | clean; kill switch since 50 (b12974) | yes (batch 2-8 F32 matvec: MoE routers and qwen35's ssm_alpha/beta at MTP verify, the server's 4-token prompt tail) |
 | 07 | mmvq-moe-rows-sm60 | all archs | clean | MoE only |
 | 08 | mmvq-mmid-batch-sm60 | pre-Volta | **dropped** (b11682, superseded by #27828, see the rebase section) | MoE only |
 | 09 | mmvq-nwarps-small-k-sm60 | pre-Turing | **deferred** (see below) | MoE only |
@@ -187,7 +188,9 @@ to. Two commits conflicted, both in `concat.cu`: 04 was dropped and 27 resolved.
   `-sm tensor`: "TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)"
   (`tests/test-llama-archs.cpp`, from #32137; the abort is the `GGML_ABORT` in the view split of
   `ggml-backend-meta.cpp`, which the gist does not touch). So MTP on Qwen4 with `-sm tensor` is untested
-  upstream and may abort. The Qwen4 bring-up checks that first (plan item Q4B).
+  upstream and may abort. The Qwen4 bring-up checks that first (plan item Q4B). Result (2026-12-04): it does
+  not abort, on stock or on the branch; the branch aborted elsewhere instead, in the gist's scratch pool (fixed
+  by 49).
 - #33000 and #33600 (internal ops, `GGML_OP_CUSTOM` in the CUDA backend): no model on the branch uses them
   yet; test-backend-ops grows to 22495 cases per card. #33507: an Inkling 2 kernel. #25584 (a view init that
   was skipped after a buffer-type max_size split, `ggml-backend.cpp`) merged clean next to 21 and the gist.
@@ -745,6 +748,8 @@ for the numbers). Same rules as the upstream set: one commit each, a kill switch
 | 46 | norm-gdn-decode | CUDA (norm: all archs; GDN: pre-Volta) | yes (every scalar 1024-thread `rms_norm` launch of every model, i.e. 19's pre-add norms until 19b, and since 19b the float4 1024-thread pre-add; the qwen35 GDN kernel at decode: 1-8 tokens per sequence up to b12212 (tg and MTP verify), on b12949 1-2 tokens without a replay, i.e. tg but not MTP) |
 | 47 | state-prefault | host (common, server) | yes (hybrid/recurrent models: every context checkpoint created into a fresh buffer, i.e. every follow-up until the checkpoint list is full; every prompt-cache save). Measurable only without MTP: -15% per follow-up there, -0.5% on the MTP production line |
 | 48 | state-thp | host (common; Linux) | yes (every state buffer of 32 MiB or more: hybrid/recurrent checkpoints and prompt-cache entries; huge pages only while the kernel has free 2 MiB blocks, i.e. on the production line with `--load-mode dio`). Fresh checkpoint 105 -> 53 ms with MTP |
+| 49 | meta-scratch-data-only | host (meta backend, `-sm tensor`) | yes (bug fix for the gist: every graph-external memset/set/get of a compute tensor; it was a crash on Qwen4-35B-A3B with MTP, whose graph is larger than the free part of the pool) |
+| 50 | mmvf-pascal-knob | sm_60 (CUDA) | a kill switch only (`GGML_CUDA_MMVF_PASCAL_LEGACY=1` turns patch 05 off); the fifth switch of the stock-math set |
 
 ### 31 server-ckpt-adopt
 
@@ -1724,6 +1729,48 @@ Switches (read once): `LLAMA_STATE_THP=0` keeps `std::allocator`. With `LLAMA_ST
 well, that is exactly patch 47; this was checked (run X0 = base). `LLAMA_STATE_THP=2` madvises without
 the guard and is for measurements only.
 
+### 49 meta-scratch-data-only
+
+`ggml/src/ggml-backend-meta.cpp`, host, `-sm tensor` only. A bug fix for the gist, found in the Qwen4-35B-A3B
+bring-up (2026-12-04, `~/p100-opt/q4b/REPORT.md`, validation `~/p100-opt/p49/REPORT.md`).
+
+The gist answers graph-external accesses to a meta tensor (`memset_tensor`, `set_tensor`, `get_tensor` and the two
+async variants) through a thread-local scratch pool of per-device shard tensors, 16*1024 slots per shard context,
+compacted when it is more than 3/4 full. Registering a tensor in it also registered its whole src graph, recursively:
+`init_tensor_impl` resolves `src[]` through the same container. The server reads the MTP hidden states
+(`t_h_nextn`) of every decode back to the host. After each graph rebuild that read rebuilt every node behind the
+tensor in the pool, 6744 nodes for Qwen4 with MTP (5390 without), while compaction guarantees only 4096 free slots.
+`llama-server` on `-sm tensor` with draft-mtp aborted at the first decode of request 1 with `GGML_ASSERT(obj_new)`
+("not enough space in the context's memory pool, needed 6029680, available 6029312"), in 2 of 3 loads. Stock has no
+such pool and ran all requests. Qwen3.8 never overflowed (smaller graph), and upstream's own feared abort under
+`-sm tensor` with MTP (the k-pool view, b12974 rebase section) did not happen at all.
+
+The fix: scratch pools are `data_only`. A registration there resolves the view chain (the data pointer needs it)
+and leaves `src[]` empty; all five users of the pool only copy data. A read then takes a handful of slots.
+
+Kill switch: `GGML_META_SCRATCH_SRC=1` (read once) registers the src graph again; with it the abort comes back
+exactly as before (same assert, same sizes).
+
+Validated on krk-lab: 0 warnings; `test-llama-archs` 604/604 three times, and with the kill switch. The Qwen4 production
+line (`-sm tensor` + MTP, `-c 98304`, `--cache-ram 8192`: requests 0-6, an 88256-token fill, 4 follow-ups including
+a RAM-cache restore) on two loads: no abort, byte-identical in all 12 requests (text, predicted tokens, acceptance),
+t/s within 0.3%. Request 0 equals the pre-fix build's. Qwen3.8 Q6_K MTP smoke: the four results of the b12974
+validation, t/s level (ratio 0.9999), VRAM unchanged. On Qwen4 request 0 is +0.3-0.4% faster (less host work per
+decode).
+
+### 50 mmvf-pascal-knob
+
+`ggml/src/ggml-cuda/mmvf.cu`. A kill switch for patch 05, which has none: `GGML_CUDA_MMVF_PASCAL_LEGACY=1` (read once)
+returns upstream's `ne11 <= 3` for F32 src0 on pre-Turing NVIDIA, so 4-8 columns go to cuBLAS as in stock.
+
+Why: on Qwen4-35B-A3B the four-switch stock-math set did not reproduce stock on the server's MTP path (request 0 of
+the bring-up smoke differed at byte 315), while perplexity was identical. Qwen4's MoE router is an F32 matmul. With
+MTP's 4-column verify batch, and the server's 4-token prompt tail (`[n-4, n)`, section 35), 05 runs it on `mmvf` where
+stock runs cuBLAS SGEMM. `--spec-draft-n-max 2` alone cannot take 05 out, because of the prompt tail. With the knob
+added (the five-switch set), the branch equals stock in all 7 requests (text, predicted tokens, acceptance), and on
+identical output it is 14-20% faster than stock on MTP decode. `test-backend-ops -o MUL_MAT` passes 2845/2845 with
+and without the knob. Default behaviour is unchanged.
+
 ### 19b pre-add-float4 (follow-up to 19)
 
 Folded into 19 on b12949 (the no-loop launch of the float4 pre-add sits in 46, the `RMS_NORM_LAUNCH` helper
@@ -1865,6 +1912,7 @@ list only its definition and the call inside `ggml_backend_meta_simple_tensor_en
 | `LLAMA_DEC_SLOTS=N` (default 4, 0 = off), `LLAMA_DEC_MAX_TOK` (default 4) | 22 | decode slots (not on the branch) |
 | `LLAMA_MTP_DRAFT_VOCAB=<file>` | 15 | enable draft vocab subset |
 | `GGML_A16_*` | 12 | Q4_1 HFMA2 kernel tuning |
+| `GGML_META_SCRATCH_SRC=1` | 49 | kill switch (the gist's scratch pools register the whole src graph of a tensor again; Qwen4-35B-A3B with MTP on `-sm tensor` then aborts at request 1) |
 | `GGML_CUDA_DISABLE_FUSION=1` | upstream | disables all CUDA fusion, including the patched rules of 18, 19, 20, 23 (since #33087 the check sits in the callers of `ggml_cuda_try_fuse`) |
 | `LLAMA_GRAPH_REUSE_DISABLE=1` | upstream | disables graph reuse (28.9 -> 18.1 t/s tg here, -27%; pp unchanged) |
 | `LLAMA_SERVER_CKPT_LEGACY=1` | 31 | upstream checkpoint placement (3 checkpoints + 3 decodes per follow-up) |
@@ -1874,6 +1922,7 @@ list only its definition and the call inside `ggml_backend_meta_simple_tensor_en
 | `GGML_A16K_SHORTK=0` | 34 | kill switch (prefetch mode 2 off, patch 33 configuration) |
 | `GGML_A16K_SHORTK_NB=N` (default 24), `GGML_A16K_PF=2` | 34 | width-1 block-count threshold for mode 2; force prefetch mode 2 |
 | `GGML_CUDA_MMVQ_MAX_COLS_SM60=8` | 35 | kill switch (per-type MMVQ column ceiling on GP100; 8 or 0 = upstream `ne11 <= 8`, values below 8 clamped) |
+| `GGML_CUDA_MMVF_PASCAL_LEGACY=1` | 50 (for 05) | kill switch for 05 (F32 `mmvf` up to 3 columns on Pascal, as upstream; 4-8 go to cuBLAS again). Part of the stock-math set since 2026-12-04 |
 | `GGML_CUDA_MMVQ_COLS_CHUNK=N` (2-8, default 7), `GGML_CUDA_MMVQ_COLS_LOG=1` | 35 | target chunk width of the column split (floor N-1; 8 = fewest chunks); log the first 32 chunked calls |
 | `GGML_CUDA_FATTN_TILE_LEGACY=1` | 36 | kill switch (b10758 flash-attention tile kernels: old `(256, 256, 2)` entry, no GQA 6 packing) |
 | `GGML_CUDA_FATTN_LOG=1` | 36 | one stderr line per distinct flash-attention launch tuple (kernel kind, ncols1/ncols2, config, blocks per SM, parallel_blocks, grid) |
@@ -1890,7 +1939,7 @@ list only its definition and the call inside `ggml_backend_meta_simple_tensor_en
 | `LLAMA_STATE_PREFAULT=0|1|2` | 47, 48 | prefault of grown state buffers: 0 = none (upstream since #30137), 1 = memset (patch 47), 2 = `MADV_POPULATE_WRITE` (default since 48) |
 | `LLAMA_STATE_THP=0|1|2` | 48 | state buffers of 32 MiB or more: 0 = `std::allocator` (kill switch; with `LLAMA_STATE_PREFAULT=1` = patch 47), 1 = 2 MiB-aligned mapping, `MADV_HUGEPAGE` while `/proc/buddyinfo` has free 2 MiB blocks (default), 2 = without that guard (measurement only: compaction stalls) |
 
-No kill switch: 01, 02, 05, 10, 11, 14, 16, 17, 21, 29, 30, 45 (and the MoE-only 07).
+No kill switch: 01, 02, 10, 11, 14, 16, 17, 21, 29, 30, 45 (and the MoE-only 07).
 To bisect one of those, build with the commit dropped (`git rebase -i` or
 `git revert`). 21 is a scheduler patch (`ggml-backend.cpp`, lazy `ggml_backend_sched_reset`)
 next to where the meta backend crash lived; it was on the branch for the 89k validation run
@@ -2007,7 +2056,8 @@ is a large context (50k+) followed by a request with a near-exact prefix cache h
 assert and for the router respawning the child; `GGML_META_DEBUG=1` logs the meta backend's
 rebuilds if that needs pinning down.
 
-Output vs. stock: the patches that change numbers are 12 (Q4_1 weights, n >= 2), 15 (off
+Output vs. stock: the patches that change numbers are 05 (F32 matmuls of 4-8 columns on Pascal: mmvf where
+stock runs cuBLAS; on Qwen4-35B-A3B the MoE router at MTP verify and the server's 4-token prompt tail), 12 (Q4_1 weights, n >= 2), 15 (off
 unless `LLAMA_MTP_DRAFT_VOCAB` is set), 19 (on b12212 only until 19b: the pre-add norms kept the scalar
 summation order where stock's ADD + RMS_NORM+MUL runs #29720's float4 path; bit-identical since 19b, which
 is part of 19 since b12949), 32/33 (every Q4_K, Q5_K,
@@ -2018,8 +2068,10 @@ prompts, seen on b11436 after ~75 tokens of a 22k-token prompt; on b11682 the br
 stock on that prompt) and 46 (GDN reduction order at 1-2 tokens without a replay on Pascal; 1-8 tokens up to b12212). Run the greedy comparison
 (`--temp 0 --seed 1`, same prompt, this build vs a stock build of the same base commit) with
 `GGML_CUDA_DISABLE_MMVQ_F16_K=1 GGML_CUDA_FATTN_TILE_LEGACY=1 GGML_CUDA_GDN_COLS_PER_WARP=4
-GGML_CUDA_MMVQ_MAX_COLS_SM60=8`. The third switch dates from patch 46. The fourth dates from 2026-12-04 (SW3S): the
-earlier checks never contained a batch of 9-64 tokens, while the server's MTP smoke did. From b12212 until 19b the
+GGML_CUDA_MMVQ_MAX_COLS_SM60=8 GGML_CUDA_MMVF_PASCAL_LEGACY=1`. The third switch dates from patch 46. The fourth dates
+from 2026-12-04 (SW3S): the earlier checks never contained a batch of 9-64 tokens, while the server's MTP smoke did. The
+fifth (patch 50) dates from the Qwen4 bring-up the same day: on Qwen3.8 four switches already reproduced stock, on
+Qwen4-35B-A3B they did not (request 0 differed at byte 315) and five do (all 7 requests). From b12212 until 19b the
 set also needed `GGML_CUDA_DISABLE_FUSE_PRE_ADD=1`. With the switches
 set the output is expected to be identical to the last token, not just similar, and any
 divergence is a bug; bisect at runtime with the kill switches above (start with `GGML_CUDA_DISABLE_FUSION=1` on both builds,
@@ -2449,3 +2501,25 @@ on `qwen35` that the kill switches above do not explain points here first.
   04 leaves upstream's flat kernel at ne0 <= 128 where 04 went to 255 (pp200 -0.25% without MTP, item CW), and
   upstream skips qwen4exp's draft-rollback check under `-sm tensor` because the meta backend aborts there
   (item Q4B).
+- 2026-12-04: on the user's go, production `/home/krk/llama.cpp` switched to `p100-b12974` (02f0a7c41, README step 1):
+  rebuild 22 min, 0 warnings, the b12949 binaries kept as `build-p100-b12949`. Smoke on the cached Q6_K model: the
+  `GGML_A16K_CHECK=1` raw sample equals the validation's (6d52f4fc, 0 lines), pp2048 471.45, tg128 25.09 t/s. Not
+  started serving.
+- 2026-12-04: Qwen4-35B-A3B bring-up (plan item Q4B, Opus agent, `~/p100-opt/q4b/REPORT.md`).
+  - The UD-Q4_K_M files match Hugging Face's sha256. The engram table (`per_layer_token_embd`, 10986.57 MiB) sits in
+    a CPU buffer without `-ot`. b12974 defaults to `--lazy-mode auto`, which would read it row by row from disk;
+    with `--load-mode dio --lazy-mode off` the data SSD is not read during generation.
+  - Perplexity (wikitext-2, 20 chunks): 6.5656 on stock and branch, all chunks identical. `-sm tensor` without MTP:
+    pp512 +9.5%, pp2048 +0.2%, tg128 +2.2% (46.48 vs 45.47 t/s) against stock.
+  - MTP on `-sm tensor` works upstream (rejected drafts and rollbacks included), against the test-llama-archs
+    TODO. The branch aborted at request 1 in the gist's scratch pool: patch 49. The four-switch stock-math set did
+    not reproduce stock on the MTP path: patch 05, knob in patch 50.
+  - Patches 49 and 50 validated the same day (`~/p100-opt/p49/REPORT.md`, sections 49 and 50): the production line
+    runs, two loads byte-identical; five switches equal stock in all 7 requests; Qwen3.8 MTP smoke unchanged. With
+    identical output the branch is 14-22% faster than stock on MTP decode.
+  - Production line found: `-sm tensor` + draft-mtp, `-c 98304`, `--cache-ram 8192`: peak 15769 MiB per card after
+    an 88k fill, lowest MemAvailable 12.3 GB (with the 2.46 GB state of the 88k prompt cached). The largest `-c` is
+    about 110k: the CUDA pool grows ~0.5 GB per card at the first long prompt whatever `-c` is.
+    `--spec-draft-n-max 2`: same text, +10% mean (6 of 7 requests faster), not yet tested with a fill.
+  - Disk: the sha256 read gave 4 BadCRC link resets and libata limited the link to 3.0 Gbps (12:58); after that
+    18 Qwen4 loads, one Q6_K read and load, 0 disk lines.
