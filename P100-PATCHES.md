@@ -4,7 +4,8 @@ This branch is upstream `master` plus the Tesla P100 (sm_60) performance patch s
 meta-backend fix for `-sm tensor`. It is a private fork branch, not meant for upstream PRs.
 
 Target machine: 2x Tesla P100-PCIE-16GB, CUDA 12.x (CUDA 13 dropped Pascal), `-sm tensor`.
-Models in use: Qwen3.8-27B (arch `qwen35`, Q4_K_M / Q6_K), planned Gemma-4 31B (Q4_K_M / Q4_K_XL).
+Models in use: Qwen3.8-27B (arch `qwen35`, Q4_K_M / Q6_K), planned Gemma-4 31B (Q4_K_M / Q4_K_XL) and
+Qwen4-35B-A3B (arch `qwen4exp`, MoE, UD-Q4_K_M; the reason for the b12974 rebase, not yet run on the branch).
 
 ## Sources
 
@@ -18,23 +19,25 @@ Every patch also carries its reasoning in the comments it adds to the source.
 
 ## Branch layout
 
-- Base: upstream `master` at `ee4671584` (tag `b12949`, master of 2026-12-02).
+- Base: upstream `master` at `72a780e6a` (tag `b12974`, master of 2026-12-04).
 - One commit per patch, subject `p100: NN-name`, in the original numeric order.
   Order matters: several patches touch the same lines and later ones build on earlier ones.
 - Commits after the patch series: the meta backend gist, this document, and local patches
   written for this machine with subject `p100x: NN-name`, numbered from 31 so they never collide
   with the upstream patch repo's 01-30 (see "Local patches" below). 09, 22 and 28 are not on the
-  branch (deferred, see below); 03, 06 and 08 were dropped (superseded upstream, see below), and 24
-  and 25 on b12949 (superseded by upstream's in-place recurrent states, see the b12949 rebase section).
+  branch (deferred, see below); 03, 06 and 08 were dropped (superseded upstream, see below), 24
+  and 25 on b12949 (superseded by upstream's in-place recurrent states, see the b12949 rebase section), and
+  04 on b12974 (superseded by upstream's flat concat kernel, see the b12974 rebase section).
 - Patch 19 includes the float4 pre-add written on 2026-11-12 as `p100x: 19b-pre-add-float4` (section
   19b). It was folded into 19 on b12949; two of its hunks sit in 40 and 46, which introduce the code they
   extend.
 - One branch per upstream base, named `p100-b<build>` (`p100-b10133`, `p100-b10630`,
-  `p100-b10758`, `p100-b11436`, `p100-b11682`, `p100-b12212`, `p100-b12949`). A rebase starts a new branch
-  and leaves the old one untouched, so every build stays available for recovery. This document describes
-  `p100-b12949`; what the rebase from `p100-b12212` changed is in "Rebase onto ee4671584 (b12949)" below.
+  `p100-b10758`, `p100-b11436`, `p100-b11682`, `p100-b12212`, `p100-b12949`, `p100-b12974`). A rebase starts
+  a new branch and leaves the old one untouched, so every build stays available for recovery. This document
+  describes `p100-b12974`; what the rebase from `p100-b12949` changed is in "Rebase onto 72a780e6a (b12974)"
+  below.
 
-## Status per patch (against ee4671584)
+## Status per patch (against 72a780e6a)
 
 Scope tags are from the patch repo. "Fires" says whether the patch does anything for the
 models listed above; inert patches are kept to stay close to the upstream patch set.
@@ -43,7 +46,7 @@ models listed above; inert patches are kept to stay close to the upstream patch 
 |---:|---|---|---|---|
 | 01 | vmad-dp4a-sm60 | sm_60 | clean | yes (all quantized matvec) |
 | 02 | mmvq-rows-per-block-sm60 | pre-Turing | moved (b12212, #30517); moved (b12949, #25479 PASCAL_DP4A table, #31268 ORIN table) | yes |
-| 04 | concat-non-cont-flat | CUDA | moved (b12949, #33006: context only) | qwen35 (delta-net) |
+| 04 | concat-non-cont-flat | CUDA | moved (b12949, #33006: context only); **dropped** (b12974, superseded by #33389: upstream's flat kernel, up to ne0 128 where 04 went to 255, see the rebase section) | - |
 | 05 | mmvf-f32-pascal | pre-Turing | clean | yes (batch 2-8 F32 matvec) |
 | 07 | mmvq-moe-rows-sm60 | all archs | clean | MoE only |
 | 08 | mmvq-mmid-batch-sm60 | pre-Volta | **dropped** (b11682, superseded by #27828, see the rebase section) | MoE only |
@@ -65,7 +68,7 @@ models listed above; inert patches are kept to stay close to the upstream patch 
 | 24 | fuse-gdn-state-gather | CUDA (delta-net) | **dropped** (b12949, superseded by #28841/#30139: the states are read in place, see the rebase section) | - |
 | 25 | gdn-gather-single-snapshot | CUDA (delta-net) | **dropped** (b12949, with 24) | - |
 | 26 | cpy-fused-rows | CUDA | clean | yes |
-| 27 | fuse-concat-gather | CUDA (delta-net) | **rewritten** (b12949: the GET_ROWS -> CONCAT fold is gone with 24, the per-row concat stays) | qwen35 at plain decode (dim-0 conv concat, 16-byte rows; 48 x 3.08 us against upstream's 4.27, -0.53% tg without it); not with MTP (the replay concat is along dim 1: 52 `concat_cont` per verify step, as stock) |
+| 27 | fuse-concat-gather | CUDA (delta-net) | **rewritten** (b12949: the GET_ROWS -> CONCAT fold is gone with 24, the per-row concat stays); moved (b12974: 04's kernel sat in its context; it runs in front of #33389's path, range-diff `=`) | qwen35 at plain decode (dim-0 conv concat, 16-byte rows; 48 x 3.08 us against upstream's 4.27, -0.53% tg without it); not with MTP (the replay concat is along dim 1: 52 `concat_cont` per verify step, as stock) |
 | 28 | top-k-partial | CUDA | **deferred** (see below) | GPU sampling only |
 | 29 | mmvq-iq3xxs-grid-smem | CUDA | clean | IQ3_XXS only |
 | 30 | mmvq-ksigns-smem | CUDA | clean | IQ2/IQ3 only |
@@ -155,6 +158,62 @@ Conflicts with upstream #27466 (`f8dbcd618`, "ROCm: add radix TOP_K for long row
 rewrote most of `top-k.cu`; the conflict is one block covering the whole region 28 edits. Only
 used with GPU (backend) sampling, which is off here, so deferred on 2026-09-02 instead of
 re-implemented. Revisit if GPU sampling is switched on.
+
+## Rebase onto 72a780e6a (b12974)
+
+2026-12-04: `p100-b12949` (`3c27ed2a7`) rebased onto `72a780e6a` (tag b12974, 25 upstream commits) as
+`p100-b12974`. The reason is #33626, which adds arch `qwen4exp` for Qwen4-35B-A3B, the model production moves
+to. Two commits conflicted, both in `concat.cu`: 04 was dropped and 27 resolved. The branch has 78 commits;
+`git range-diff` shows every other commit as `=`, 27 included.
+
+- 04 (`concat-non-cont-flat`): #33389 adds `concat_non_cont_flat`, the same one-thread-per-element 1D kernel
+  for a non-contiguous CONCAT with a small `dst->ne[0]`, so 04 was dropped (`git rebase --skip`). Upstream
+  takes it for `ne0 <= CUDA_CONCAT_BLOCK_SIZE / 2` (128), 04 took it for ne0 < 256. Measured in perf mode
+  (dim 0, F32, [3,5120] + n tokens): up to ne0 128 upstream's kernel is 3-5% faster than 04's; at ne0
+  129-255 the block-per-row `concat_non_cont` runs instead and is 1.4-2.6x slower (ne0 129: 73.7 against
+  29.5 us; ne0 255: 81.4 against 58.5 us). On qwen35 that is the conv concat of a prompt batch of 126-252
+  tokens without an MTP replay: pp200 -0.25% (255.90 against 256.53 t/s; per batch per card 48 x 84.3 us
+  against 48 x 48.3 us). The production MTP line does not hit it (its replay concat is along dim 1 with
+  contiguous operands: `concat_cont`), and neither does plain decode (27). Raising upstream's bound to 255 is
+  plan item CW. #33389 also reworked `concat_non_cont`: 10% faster at ne0 256, 20% faster for a dim-1
+  non-contiguous b, 1-5% slower for the largest prefill conv shapes ([3,10240] + 4096: 2189 against
+  2083 us). pp2048 on the real model is level.
+- 27 (`concat.cu`): the conflict was 04's kernel in its context. 27's block (`concat_rows_vec16`,
+  `concat_rows_cuda`, `GGML_CUDA_DISABLE_CONCAT_ROWS`) is unchanged and still runs first in `concat_cuda`
+  (`sizeof(T) == 4`, dim 0, 16-byte rows), before upstream's flat or non-contiguous path.
+- #33626 (qwen4): `qwen4exp` is MoE + delta-net GDN + per-layer token embeddings (`per_layer_token_embd`,
+  the "engram" table) + a built-in MTP head. `test-llama-archs` runs it on both cards, on the CPU and through
+  the meta backend (`-sm tensor`), and it passes everywhere. Upstream skips its draft-rollback check under
+  `-sm tensor`: "TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)"
+  (`tests/test-llama-archs.cpp`, from #32137; the abort is the `GGML_ABORT` in the view split of
+  `ggml-backend-meta.cpp`, which the gist does not touch). So MTP on Qwen4 with `-sm tensor` is untested
+  upstream and may abort. The Qwen4 bring-up checks that first (plan item Q4B).
+- #33000 and #33600 (internal ops, `GGML_OP_CUSTOM` in the CUDA backend): no model on the branch uses them
+  yet; test-backend-ops grows to 22495 cases per card. #33507: an Inkling 2 kernel. #25584 (a view init that
+  was skipped after a buffer-type max_size split, `ggml-backend.cpp`) merged clean next to 21 and the gist.
+  The rest is UI, Vulkan, Hexagon, RPC and gguf-py. `ggml-backend-meta.cpp` did not change upstream.
+
+Validation on krk-lab, 2026-12-04 (Opus agent, report `~/p100-opt/r12974/REPORT.md`). Arms: new =
+`p100-b12974`, up = stock `72a780e6a`, prev = the production code (`p100-b12949` with the 46 fix,
+`~/p100-opt/b12949/fix46/build`), sw4 = new with the four stock-math switches. Model: Qwen3.8-27B UD-Q6_K with
+q8_0 KV only, the production line.
+
+- Builds: new and up 0 warnings. test-backend-ops 22495/22495 on each card (b12949: 22438). `-o CONCAT`:
+  252/252 in both arms on both cards, per-case lines identical. test-llama-archs 3/3, 604 cases each.
+- Greedy: short, up = sw4 (eb037895) and new = prev (3262cfa8, first difference from stock at byte 1548, as on
+  b12949); long, all four arms a0fc8e93. Perplexity 6.0869 in up, new and sw4, equal in 20/20 chunks. A16K
+  check: 0 lines, raw and chat.
+- MTP server smoke (4 requests): new with the four switches equals stock in all 4 (text, predicted tokens and
+  acceptance); new equals prev in all 4, two runs each. Peak VRAM per card 15571 MiB (prev the same, stock
+  15777).
+- Speed, new against prev: pp2048 470.94 vs 471.23 (-0.06%, ranges overlap), tg128 25.07 vs 25.07, MTP smoke
+  -0.03% (ratio 0.9997, run-to-run spread 0.00-0.04%). Census: kernel set and counts identical at steady
+  decode (1803.6 per eval per card; 27's `concat_rows_vec16` 48 x 3.29 us) and per MTP verify step (2160
+  kernels, 90 memcpys; the replay concat is 52 `concat_cont` at 5.60 us).
+- Disk: the Q6_K file had dropped out of the page cache (the user's Qwen4 download, then the builds), so the
+  agent re-read it once on purpose. One BadCRC link reset during the read (allowed kinds; the link stayed at
+  6.0 Gbps), then a 1.2 GB range that was evicted during that same read was read again. 0 disk lines after
+  that.
 
 ## Rebase onto ee4671584 (b12949)
 
@@ -1831,7 +1890,7 @@ list only its definition and the call inside `ggml_backend_meta_simple_tensor_en
 | `LLAMA_STATE_PREFAULT=0|1|2` | 47, 48 | prefault of grown state buffers: 0 = none (upstream since #30137), 1 = memset (patch 47), 2 = `MADV_POPULATE_WRITE` (default since 48) |
 | `LLAMA_STATE_THP=0|1|2` | 48 | state buffers of 32 MiB or more: 0 = `std::allocator` (kill switch; with `LLAMA_STATE_PREFAULT=1` = patch 47), 1 = 2 MiB-aligned mapping, `MADV_HUGEPAGE` while `/proc/buddyinfo` has free 2 MiB blocks (default), 2 = without that guard (measurement only: compaction stalls) |
 
-No kill switch: 01, 02, 04, 05, 10, 11, 14, 16, 17, 21, 29, 30, 45 (and the MoE-only 07).
+No kill switch: 01, 02, 05, 10, 11, 14, 16, 17, 21, 29, 30, 45 (and the MoE-only 07).
 To bisect one of those, build with the commit dropped (`git rebase -i` or
 `git revert`). 21 is a scheduler patch (`ggml-backend.cpp`, lazy `ggml_backend_sched_reset`)
 next to where the meta backend crash lived; it was on the branch for the 89k validation run
@@ -1926,8 +1985,8 @@ git format-patch --no-numbered --zero-commit -o patches/ <base>..p100-b<build>
 ```sh
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/bin/test-backend-ops                       # b12949: 22438 tests per card, 0 failures (b12212: 19709 with 19b)
-./build/bin/test-llama-archs                       # every arch through -sm tensor on the GPUs (meta backend); b12949: 604 cases (b12212: 570)
+./build/bin/test-backend-ops                       # b12974: 22495 tests per card, 0 failures (b12949: 22438)
+./build/bin/test-llama-archs                       # every arch through -sm tensor on the GPUs (meta backend); b12974: 604 cases, qwen4exp included (b12212: 570)
 ./build/bin/llama-bench -m <model> -ngl 99 -sm tensor -p 512 -n 64   # compare with stock master
 ~/p100-opt/c2/check6.sh                            # GQA 6 tile path of 36/38 (no test-backend-ops case)
 ```
@@ -2381,3 +2440,12 @@ on `qwen35` that the kill switches above do not explain points here first.
     request before it (151/258 alone or first, 150/261 after another request, same text). The likely cause is
     the MTP draft's `pending_h` (`common/speculative.cpp`), which `begin()` does not reset; not proven. So
     compare acceptance only at equal request order, as t6 does.
+- 2026-12-04: rebase onto `72a780e6a` (b12974, 25 upstream commits) as `p100-b12974`, for #33626 (Qwen4-35B-A3B,
+  arch `qwen4exp`). 04 dropped as superseded by #33389 (upstream's flat concat kernel); 27 resolved, unchanged.
+  Validated on krk-lab by an Opus agent (`~/p100-opt/r12974/REPORT.md`, section "Rebase onto 72a780e6a
+  (b12974)"): 0 warnings, test-backend-ops 22495 per card, test-llama-archs 604 with qwen4exp; on the Q6_K q8_0
+  production line the outputs equal the production code's (greedy, perplexity, MTP smoke) and, with the four
+  switches, stock's; speed level (pp2048 -0.06%, tg128 0.00%, MTP -0.03%). Two findings for the plan: dropping
+  04 leaves upstream's flat kernel at ne0 <= 128 where 04 went to 255 (pp200 -0.25% without MTP, item CW), and
+  upstream skips qwen4exp's draft-rollback check under `-sm tensor` because the meta backend aborts there
+  (item Q4B).
