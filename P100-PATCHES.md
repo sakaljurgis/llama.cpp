@@ -2532,3 +2532,10 @@ on `qwen35` that the kill switches above do not explain points here first.
 - 2026-12-04: plan item KVC (Opus agent, `~/p100-opt/kvc/REPORT.md`): Qwen4 context against KV type and ubatch.
   q8_0 KV at `-ub 1024` holds `-c 186368` with MTP; F16 at `-ub 1024` holds 153600. q8_0's quality was not measurably
   different from F16. The user chose q8_0 at 186368, now in the presets file (P100-README section 3a).
+- 2026-12-04: plan item TC (Opus agent, `~/p100-opt/tc/REPORT.md`): Qwen4 tool calls with the GGUF's own template on
+  the production line. Qwen3-Coder XML parser, 447 requests, 0 parse or server errors with `tool_choice` auto, and
+  the 6-tool agent loop 5/5. Limits:
+  - Qwen4 drops a written file's final newline (model behaviour, client fix);
+  - `tool_choice` required, named function and none are broken in `common/parsers/qwen3-coder.cpp` (plan item TCU);
+  - a value line that is exactly `</parameter>` cannot pass.
+  Qwen3.8 with the user's template uses the same parser. The template needs no change (P100-README section 3a).
