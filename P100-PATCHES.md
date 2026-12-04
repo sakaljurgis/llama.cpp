@@ -361,7 +361,10 @@ after 11:17.
 - MTP outputs: in `llama-speculative-simple` the fixed branch with the stock-math set equals stock. In
   `llama-server` with draft-mtp it does not: request 1 gets another text, request 2 the same text with
   other acceptance (60/75 vs 61/72), with and without the fix (two runs each; stock three runs, stable).
-  Something outside the three switches changes the server's MTP path; not investigated (plan item SW3S).
+  Something outside the three switches changes the server's MTP path (plan item SW3S). Resolved 2026-12-04:
+  patch 35. The server's first prompt batch of n-4 tokens is 21-27 columns in this smoke, and 35 runs it on
+  chunked MMVQ where stock dequantizes for cuBLAS. With `GGML_CUDA_MMVQ_MAX_COLS_SM60=8` added, all 4 requests
+  equal stock (change log 2026-12-04).
 - Gemma 4 31B (gotcha 31): `GGML_A16K_CHECK=1` raw sample and a 64-token chat greedy sample equal stock and
   the stock-math set, 0 `a16k_check` lines.
 - Memory: 218 MiB less per card than b12212 at load (15567 vs 15785 MiB), after a 2-turn chat (15795 vs
@@ -915,6 +918,16 @@ old at -ub 512 and at -ub 16, so A8 does not move the sampled tokens on that pro
 branch's divergence from stock at word 76 is patch 32/33 and disappears with
 `GGML_CUDA_DISABLE_MMVQ_F16_K=1` on top of the kill switch. Full `test-backend-ops` 14675/14675 on
 CUDA0 and CUDA1.
+
+Server prompts (SW3S, 2026-12-04): for a hybrid model `llama-server` decodes every prompt as `[0, n-4)` plus
+`[n-4, n)`, so that it can save a context checkpoint before the last 4 tokens (upstream's `checkpoint_offsets
+{4 + n_ubatch, 4}` in `server-context.cpp`). The MTP draft context decodes the same batch. So a prompt of 13
+tokens up to the ceiling + 4 puts its first batch on this path. The 4-request MTP smoke's first batches are 27, 22,
+21 and 26 columns. With the other three stock-math switches, requests 1 and 2 differed from stock: a near tie at
+character 872 of request 1, and other draft acceptance in request 2. Adding `GGML_CUDA_MMVQ_MAX_COLS_SM60=8` made
+all 4 requests equal stock. The flip sits exactly at the batch width: for request 1's 22 columns, ceiling 21 gives
+stock's text and ceiling 22 the branch's. `llama-completion` on request 1's 26-token prompt diverges the same way.
+The stock-math set is four switches since then (test checklist).
 
 Kill switch `GGML_CUDA_MMVQ_MAX_COLS_SM60=8` (or `=0`): every type goes back to 8, the a16k width
 gate is the pre-A8 one and both loops run exactly once with no offset, i.e. the launches of
@@ -1939,15 +1952,19 @@ Output vs. stock: the patches that change numbers are 12 (Q4_1 weights, n >= 2),
 unless `LLAMA_MTP_DRAFT_VOCAB` is set), 19 (on b12212 only until 19b: the pre-add norms kept the scalar
 summation order where stock's ADD + RMS_NORM+MUL runs #29720's float4 path; bit-identical since 19b, which
 is part of 19 since b12949), 32/33 (every Q4_K, Q5_K,
-Q6_K matvec at decode widths 1-8, on by default), 36 (flash-attention summation order on long
+Q6_K matvec at decode widths 1-8, on by default), 35 (every quantized MUL_MAT from 9 columns up to the per-type
+ceiling of 32-64: short prompts, the server's first prompt batch of n-4 tokens, follow-up re-decodes; chunked
+MMVQ where stock dequantizes for cuBLAS), 36 (flash-attention summation order on long
 prompts, seen on b11436 after ~75 tokens of a 22k-token prompt; on b11682 the branch defaults equal
 stock on that prompt) and 46 (GDN reduction order at 1-2 tokens without a replay on Pascal; 1-8 tokens up to b12212). Run the greedy comparison
 (`--temp 0 --seed 1`, same prompt, this build vs a stock build of the same base commit) with
-`GGML_CUDA_DISABLE_MMVQ_F16_K=1 GGML_CUDA_FATTN_TILE_LEGACY=1 GGML_CUDA_GDN_COLS_PER_WARP=4` (the third
-one since patch 46; from b12212 until 19b also `GGML_CUDA_DISABLE_FUSE_PRE_ADD=1`): with the switches
+`GGML_CUDA_DISABLE_MMVQ_F16_K=1 GGML_CUDA_FATTN_TILE_LEGACY=1 GGML_CUDA_GDN_COLS_PER_WARP=4
+GGML_CUDA_MMVQ_MAX_COLS_SM60=8`. The third switch dates from patch 46. The fourth dates from 2026-12-04 (SW3S): the
+earlier checks never contained a batch of 9-64 tokens, while the server's MTP smoke did. From b12212 until 19b the
+set also needed `GGML_CUDA_DISABLE_FUSE_PRE_ADD=1`. With the switches
 set the output is expected to be identical to the last token, not just similar, and any
-divergence is a bug; bisect at runtime with the kill switches above (start with `GGML_CUDA_DISABLE_FUSION=1`,
-then `LLAMA_SAMPLER_PREFILTER=0`) before rebuilding anything. Without the switch the Q4_K path
+divergence is a bug; bisect at runtime with the kill switches above (start with `GGML_CUDA_DISABLE_FUSION=1` on both builds,
+since it turns off stock's fusions too, then `LLAMA_SAMPLER_PREFILTER=0`) before rebuilding anything. Without the switch the Q4_K path
 of 32 may take a different token at a near-tied position (2026-09-03: identical for the first
 76 words of a 256-token run, then a different continuation); its check is the perplexity one
 in the section on 32.
@@ -2342,3 +2359,25 @@ on `qwen35` that the kill switches above do not explain points here first.
   (`2b392db0b`, README step 1): full rebuild 21 min, 0 warnings; the b12212 binaries kept as
   `build-p100-b12212` (`build-p100-b11682` is still there too). Smoke: pp512 263.05, tg64 33.40 t/s
   (b12212 production: 262.69 / 33.04), text equal to stock's, no `a16k_check`. Not started serving.
+- 2026-12-04: plan item SW3S closed with no code change. An Opus agent ran a runtime bisect, arms stock b12949
+  and the production code (`~/p100-opt/b12949/sw3s/REPORT-sw3s.md`).
+  - Cause: patch 35, not state carried between requests. Each request alone on a fresh server, `cache_prompt:
+    false` and `--cache-ram 0` all keep the same stock-vs-branch difference. The `-lv 4` checkpoint events
+    and batch splits are identical in both arms.
+  - Mechanism: the server decodes every prompt as `[0, n-4)` + `[n-4, n)` (upstream's checkpoint split). The
+    smoke's first batches are 27, 22, 21 and 26 columns. Patch 35 runs them on chunked MMVQ (ceiling 32 for Q6_K
+    and Q8_0) where stock dequantizes for cuBLAS. The branch's 208 MiB lower peak per card in that smoke is
+    that F16 buffer.
+  - Evidence: the three switches plus `GGML_CUDA_MMVQ_MAX_COLS_SM60=8` give stock in all 4 requests (two
+    runs). Every other kill switch, and all of them together without 35, leave the three-switch result. The
+    flip sits at the batch width. `llama-completion` on request 1's 26-token prompt diverges the same way.
+  - Why earlier checks passed: they never had a batch of 9-64 tokens (284- and 315-token prompts, 1-4
+    columns at decode).
+  - Consequence: the stock-math set is four switches from now on (test checklist, README section 4). It is a
+    numerical difference, the one section 35 documents, with no state involved.
+  - Disk: one deliberate read of the Q6_K file at 6.0 Gbps (3 BadCRC link resets and 4 readahead I/O errors;
+    the link stayed at 6.0 Gbps), then 0 disk lines.
+  - Upstream side note, the same code in both arms: in stock, request 1's draft acceptance depends on the
+    request before it (151/258 alone or first, 150/261 after another request, same text). The likely cause is
+    the MTP draft's `pending_h` (`common/speculative.cpp`), which `begin()` does not reset; not proven. So
+    compare acceptance only at equal request order, as t6 does.
