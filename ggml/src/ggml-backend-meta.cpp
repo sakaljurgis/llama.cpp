@@ -415,6 +415,9 @@ struct ggml_backend_meta_simple_tensor_container {
     std::map<const ggml_tensor *, std::array<char, identity_size>> identities;
     bool validate_identity = false;
     uint64_t free_gen = 0; // scratch pools: value of ggml_backend_meta_buffer_free_gen at the last reset
+    // scratch pools: the shards serve data accesses only (memset/set/get), so a registration
+    // resolves the view chain but not the src graph behind the tensor
+    bool data_only = false;
 
     ggml_backend_meta_simple_tensor_container(const ggml_init_params & params, const int n_simple) {
         ctxs.reserve(n_simple);
@@ -592,6 +595,15 @@ struct ggml_backend_meta_scratch_shards {
             };
             it = registry.emplace(n_bufs, ggml_backend_meta_simple_tensor_container(params, (int) n_bufs)).first;
             it->second.validate_identity = true;
+            // GGML_META_SCRATCH_SRC=1: register the whole src graph as before (kill switch). A read of a
+            // graph output then rebuilds every node behind it here, and the pool overflows once the graph
+            // has more nodes than the quarter of the pool that compaction keeps free (4096 entries;
+            // Qwen4-35B-A3B with MTP: 6744 nodes)
+            static const bool scratch_src = [] {
+                const char * env = getenv("GGML_META_SCRATCH_SRC");
+                return env != nullptr && atoi(env) != 0;
+            }();
+            it->second.data_only = !scratch_src;
         }
         return it->second;
     }
@@ -1532,6 +1544,10 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
         }
 
         for (int i = 0; i < GGML_MAX_SRC; i++) {
+            if (stc.data_only) {
+                t_ij->src[i] = nullptr;
+                continue;
+            }
             t_ij->src[i] = tensor->src[i];
             if (tensor->src[i] == tensor) {
                 t_ij->src[i] = t_ij;
