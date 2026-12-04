@@ -2523,3 +2523,12 @@ on `qwen35` that the kill switches above do not explain points here first.
     `--spec-draft-n-max 2`: same text, +10% mean (6 of 7 requests faster), not yet tested with a fill.
   - Disk: the sha256 read gave 4 BadCRC link resets and libata limited the link to 3.0 Gbps (12:58); after that
     18 Qwen4 loads, one Q6_K read and load, 0 disk lines.
+- 2026-12-04: on the user's go, production updated to `p100-b12974` 16dfef4cf (patches 49 and 50): incremental
+  rebuild 74 s, 0 warnings; smoke on Q6_K: A16K sample 6d52f4fc as before, 0 lines, pp2048 471.88, tg128 25.09 t/s.
+- 2026-12-04: on the user's request `~/llama-serve.sh` moved every per-model flag into a router presets file,
+  `~/llama-models.ini` (P100-README section 3). MTP now applies only to the models with an MTP head: before, every other
+  model failed to load with "failed to create MTP context". Checked with router dry runs on a spare port (`GET /models`
+  lists each model's merged arguments); no model was loaded.
+- 2026-12-04: plan item KVC (Opus agent, `~/p100-opt/kvc/REPORT.md`): Qwen4 context against KV type and ubatch.
+  q8_0 KV at `-ub 1024` holds `-c 186368` with MTP; F16 at `-ub 1024` holds 153600. q8_0's quality was not measurably
+  different from F16. The user chose q8_0 at 186368, now in the presets file (P100-README section 3a).
