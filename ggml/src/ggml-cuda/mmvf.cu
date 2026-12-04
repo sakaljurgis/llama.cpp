@@ -947,7 +947,14 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
                 // measured at 5.9% of decode GPU time.  Raising the limit to 8 measures +3.7% to
                 // +4.3% depending on the workload.  The one workload whose output was checked is
                 // bit-identical and 3.6% faster; the others were not checked.
-                return ne11 <= 8;
+                // GGML_CUDA_MMVF_PASCAL_LEGACY=1: upstream's ne11 <= 3 (kill switch; part of the stock-math
+                // set on MoE models, whose F32 router meets MTP's 4-column verify batch and the server's
+                // 4-token prompt tail here)
+                static const bool legacy = [] {
+                    const char * env = getenv("GGML_CUDA_MMVF_PASCAL_LEGACY");
+                    return env != nullptr && atoi(env) != 0;
+                }();
+                return ne11 <= (legacy ? 3 : 8);
             } else if (GGML_CUDA_CC_IS_AMD(cc)) {
                 if (fp32_mma_hardware_available(cc)) {
                     return ne11 <= 3;
