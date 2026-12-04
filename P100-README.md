@@ -57,8 +57,8 @@ step 1, so nothing in it has to change for the update. As read on 2026-10-15 (ed
 validated on this branch on 2026-10-15 (plan item C9):
 
 - It works: a 139k-token chat plus near-exact prefix-hit follow-ups, no crash; greedy output matches
-  stock with the stock-math switches of section 4 (checked again on b12949 with `llama-completion` and
-  `llama-speculative-simple`; the server's MTP path does not reproduce stock with them, plan item SW3S);
+  stock with the stock-math switches of section 4 (checked again on b12949 with `llama-completion`,
+  `llama-speculative-simple` and the server's MTP smoke, the last one with all four switches: SW3S, 2026-12-04);
   perplexity equals stock in every chunk (b12949: 6.0869; b12212 since 19b: 6.0940; before that patch 19's
   summation order gave 6.0782).
   `-sm tensor` does take quantized KV (upstream #23792); older notes here said otherwise.
@@ -121,7 +121,9 @@ governor and C-states. Do not set compute mode EXCLUSIVE_PROCESS: the router run
 Before serving a GGUF the branch has not run (plan gotcha 31): run the `GGML_A16K_CHECK=1` sample from
 step 2 with that model (`--jinja` instead of `-no-cnv` for chat models with a strict template), then
 compare a greedy chat reply against the same command with `GGML_CUDA_DISABLE_MMVQ_F16_K=1
-GGML_CUDA_FATTN_TILE_LEGACY=1 GGML_CUDA_GDN_COLS_PER_WARP=4` (stock math; since 19b without `GGML_CUDA_DISABLE_FUSE_PRE_ADD=1`). The two replies should read the same; byte-identical is not required (F16 accumulation). If
+GGML_CUDA_FATTN_TILE_LEGACY=1 GGML_CUDA_GDN_COLS_PER_WARP=4 GGML_CUDA_MMVQ_MAX_COLS_SM60=8` (stock math; since 19b
+without `GGML_CUDA_DISABLE_FUSE_PRE_ADD=1`; the fourth switch since 2026-12-04, because a short chat prompt is a
+batch of 9-64 tokens, which patch 35 runs on chunked MMVQ where stock dequantizes for cuBLAS). The two replies should read the same; byte-identical is not required (F16 accumulation). If
 anything looks off, serve with that variable set (costs ~8% tg) and note it.
 
 ## 5. Kill switches worth knowing (full table in P100-PATCHES.md, "Runtime knobs")
@@ -163,7 +165,6 @@ Next: the next upstream rebase, when it is worth one. Parked: QL1 (plan
 it decides between the options of plan section 7.
 
 Plan roadmap "Deferred code items": D4 (0.4%), the delta-net conv chain (smaller since b12949), F9
-(unverified), from b12949 the MTP replay gathers (RG, up to ~1% MTP) and the stock-math check of the
-server's MTP path (SW3S), the Q3_K matvec at 2-8 columns and a background prefault of the next checkpoint buffer (THP3, ~23 ms per
+(unverified), from b12949 the MTP replay gathers (RG, up to ~1% MTP), the Q3_K matvec at 2-8 columns and a background prefault of the next checkpoint buffer (THP3, ~23 ms per
 fresh checkpoint on top of patch 48), and the Tier 3 research items (C7 is now quantized-KV attention speed only). Everything above 1% that remains sits inside the matvec
 kernels and NCCL. Rejected with numbers so nobody repeats them: B2, E7, E8, G2/G3, F5, C3, C4.
