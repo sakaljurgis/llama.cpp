@@ -186,7 +186,23 @@ is picked up automatically. In `~/llama-models.ini` since 2026-12-04:
   (plan item NM2).
 - Fallback without patch 49: `-sm layer -ts 23,19` with MTP (prompt 578 t/s, MTP decode ~10% slower) or
   `-sm tensor` without MTP.
-- Each cold start reads ~35 GB from the data SSD (~2.5 minutes at its current 3.0 Gbps link).
+- Each cold start reads ~35 GB from the data SSD (~2.5 minutes at its current 3.0 Gbps link). A replacement NVMe
+  disk is due on 2026-12-09 (plan item NVM).
+- Tool calls (plan item TC, `~/p100-opt/tc/REPORT.md`): the GGUF's own template is fine for a coding harness with
+  OpenAI-style tools and `tool_choice` auto or absent.
+  - llama.cpp detects it as the Qwen3-Coder XML format; the user's Qwen3.8 template file uses the same parser.
+  - 447 requests: 0 parse or server errors, in every mode:
+    - arguments sent back as JSON strings;
+    - parallel calls, typed arguments, code arguments (byte-exact);
+    - streaming and not, thinking on and off;
+    - a 6-tool agent loop over a 27k-token tool result: 5/5 runs finished correctly.
+  - Qwen4 is 2-7x faster per agent turn than Qwen3.8.
+  - Known limits:
+    1. Qwen4 drops the final newline of files it writes through a tool (the model, not the parser; Qwen3.8 keeps
+       it): have the harness's `write_file` append `\n`.
+    2. `tool_choice` `"required"`, a named function, and `"none"` are broken in `common/parsers/qwen3-coder.cpp`. Use
+       auto; leave `tools` out instead of `"none"`; send only the one tool instead of naming it.
+    3. A value line that is exactly `</parameter>` cannot be passed (the format's delimiter; Qwen3.8 too).
 
 ## 4. New model checklist
 
@@ -237,7 +253,7 @@ patch does, compare the bounds too (upstream stops at ne0 128, 04 went to 255).
 
 ## 7. What is left
 
-Next: the re-plan for Qwen4-35B-A3B (plan item Q4P) from the census of 2026-12-04: per MTP step and card the dense
+Next: the NVMe migration after 2026-12-09 (plan item NVM), then the re-plan for Qwen4-35B-A3B (plan item Q4P) from the census of 2026-12-04: per MTP step and card the dense
 Q8_0 matvec at 4 columns takes 27%, the MoE matvecs ~23%, the draft head's 1-column LM head 6%, and the host and
 launch time ~20% (about 3100 launches per step). Also open: `--spec-draft-n-max 2` with a fill (plan item NM2).
 Small: CW (patch 04's bound). Parked: QL1 (plan
