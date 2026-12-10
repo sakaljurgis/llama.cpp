@@ -171,11 +171,19 @@ is picked up automatically. In `~/llama-models.ini` since 2026-12-04:
   what `llama-fit-params` reports: the indexer K cache is copied to both cards, the compute buffers grow with
   context, and q8_0 adds an F16 conversion buffer.
 
-- `--lazy-mode off` matters on this box: the default (`auto`) leaves tensors over 4 GiB on disk and reads their
-  rows on demand, which for the engram table means reads from the failing data SSD on every token. With `dio` and
-  lazy off the table is loaded into RAM once (10986.57 MiB CPU buffer) and the disk is not read while generating.
-  `-ot per_layer_token_embd=CPU` is not needed (the table already goes to the CPU), and neither is a chat-template
-  file (the GGUF's own works; `enable_thinking` is the kwarg).
+- `--lazy-mode off` stays (plan item NVM, `~/p100-opt/nvm/REPORT.md`). The default (`auto`) leaves tensors over
+  4 GiB on disk and reads their rows on demand: for the engram table that is ~25 random 4 KiB reads from the NVMe per
+  generated token. Outputs are identical (27 of 27 md5s), it gives ~11 GB of host RAM back and the start takes 17 s
+  instead of 29, but decode is 7-10% slower on text whose table rows are not cached yet, which is most new text. With
+  `dio` and lazy off the table is loaded into RAM once (10986.57 MiB CPU buffer) and the disk is not read while
+  generating.
+  - If RAM is ever short: `lazy-mode = auto` in the Qwen4 preset section, with `--load-mode dio` kept. This works
+    although the help says lazy mode needs mmap.
+  - Not mmap + lazy auto: the page cache then keeps split 1 (22.5 GB never read again) and pushes the table out, so
+    repeated text goes cold again. Patch 48 also loses its huge pages: fresh checkpoint +15%, follow-up +7%,
+    prompt-cache save +26%.
+  - `-ot per_layer_token_embd=CPU` is not needed (the table already goes to the CPU), and neither is a chat-template
+    file (the GGUF's own works; `enable_thinking` is the kwarg).
 - Host RAM: `--cache-ram 8192`, not 16384, because the table and the process take ~12.3 GB of the 31. The cache
   holds one full-context state plus small ones. The worst case (8 GiB cache plus 32 checkpoints of 70 MiB) leaves
   ~7.4 GB free.
@@ -183,11 +191,22 @@ is picked up automatically. In `~/llama-models.ini` since 2026-12-04:
   and the end. Two prompts that differ in the middle are reprocessed from the start.
 - Speed: a 22k-token prompt at 856 t/s, MTP chat 45-89 t/s depending on the request; without MTP tg 46 t/s.
   `--spec-draft-n-max 2` gave the same text and +10% on average (6 of 7 requests faster); not yet tested with a fill
-  (plan item NM2).
+  (plan item NM2). These MTP numbers are for the original MTP head; the 2026-12-07 head (below) decodes the q4client
+  set 14% faster (54-100 t/s).
 - Fallback without patch 49: `-sm layer -ts 23,19` with MTP (prompt 578 t/s, MTP decode ~10% slower) or
   `-sm tensor` without MTP.
-- Each cold start reads ~35 GB from the data SSD (~2.5 minutes at its current 3.0 Gbps link). A replacement NVMe
-  disk is due on 2026-12-09 (plan item NVM).
+- A cold start reads ~36 GB from `/mnt/hdd`, an NVMe since 2026-12-10 (plan item NVM): 29.1 s to ready with `dio`
+  (~2.5 minutes on the old SATA SSD), first token 0.6 s. The table goes into host RAM at only ~1.0 GB/s, against
+  3.2 GB/s raw (plan item TBL). Keep `--load-mode dio`: mmap with lazy off thrashes here, because the files are 35 GB
+  and the host has 31 GB. Cold starts read up to 52 GB, and the first request re-reads the table (first token 2.2-2.9 s).
+- Model files change only on purpose (plan item HFU). The router starts each model with `--hf-repo`, which checks
+  Hugging Face on every load, so `~/llama-serve.sh` sets `LLAMA_ARG_OFFLINE=1` since 2026-12-10 (the router's children
+  inherit it). To update a model: `LLAMA_CACHE=/mnt/hdd/gguf llama download -hf <repo>:<quant>`, then validate.
+- Production Qwen4 uses unsloth's update of 2026-12-07 (snapshot 3260a77d, split 1 sha256 d37d1909...; split 2 and
+  the mmproj unchanged). Only the MTP block changed (`blk.40`, 30 of 911 tensors, 0.59 GB; metadata identical). On
+  the production line: temp-0 and seeded outputs identical (q4client 7/7), draft acceptance 0.433 -> 0.545, MTP decode
+  60.6 -> 69.2 t/s (+14.3%). The old snapshot 85a51187 was deleted from the cache on 2026-12-10 (Hugging Face still
+  has it under that commit).
 - Tool calls (plan item TC, `~/p100-opt/tc/REPORT.md`): the GGUF's own template is fine for a coding harness with
   OpenAI-style tools and `tool_choice` auto or absent.
   - llama.cpp detects it as the Qwen3-Coder XML format; the user's Qwen3.8 template file uses the same parser.
@@ -253,10 +272,10 @@ patch does, compare the bounds too (upstream stops at ne0 128, 04 went to 255).
 
 ## 7. What is left
 
-Next: the NVMe migration after 2026-12-09 (plan item NVM), then the re-plan for Qwen4-35B-A3B (plan item Q4P) from the census of 2026-12-04: per MTP step and card the dense
+Next: the re-plan for Qwen4-35B-A3B (plan item Q4P) from the census of 2026-12-04: per MTP step and card the dense
 Q8_0 matvec at 4 columns takes 27%, the MoE matvecs ~23%, the draft head's 1-column LM head 6%, and the host and
-launch time ~20% (about 3100 launches per step). Also open: `--spec-draft-n-max 2` with a fill (plan item NM2).
-Small: CW (patch 04's bound). Parked: QL1 (plan
+launch time ~20% (about 3100 launches per step); census and NM2 used the original MTP head, so re-measure both with the 2026-12-07 head. Also open: `--spec-draft-n-max 2` with a fill (plan item NM2).
+Small: CW (patch 04's bound), TBL (Qwen4 table load speed). Parked: QL1 (plan
 "Final" table), answer quality of option A against C (both with MTP, coding through an agent harness);
 it decides between the options of plan section 7.
 
