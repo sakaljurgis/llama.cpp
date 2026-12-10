@@ -2539,3 +2539,59 @@ on `qwen35` that the kill switches above do not explain points here first.
   - `tool_choice` required, named function and none are broken in `common/parsers/qwen3-coder.cpp` (plan item TCU);
   - a value line that is exactly `</parameter>` cannot pass.
   Qwen3.8 with the user's template uses the same parser. The template needs no change (P100-README section 3a).
+- 2026-12-10: plan item NVM, the data disk. `/mnt/hdd` is now the new NVMe (MSI M450 500 GB on a PCIe 3.0 x4 adapter
+  in slot 4, CPU root port 00:01.0, link Gen3 x4). It was formatted with 4 KiB LBAs, GPT and ext4 (`-m 0`). 378 GB were
+  copied from the old SATA SSD with `rsync -aHAX` in 42 min. The old disk reset its link 4 times again and fell to
+  3.0 Gbps; there were only readahead I/O errors and no filesystem error. Verified: all 23 HF blobs hash to their names,
+  and `rsync -c` found 0 differences in the rest. fstab mounts the NVMe at `/mnt/hdd` (old line commented out, backup
+  `/etc/fstab.bak-2026-12-10`); the old disk stays unmounted. The disk rule and the load budgets of the earlier agent
+  briefs no longer apply. Scripts and logs: `~/p100-opt/nvme-test/`.
+  - fio on the empty drive (direct I/O, io_uring): sequential read 3279 MB/s (1733 MB/s at queue depth 1), sequential
+    write 2335 MB/s and 2287 MB/s over 96 GiB (no SLC cache cliff), 4 KiB random read 402k IOPS (57 us at queue
+    depth 1), 4 KiB random write 186k IOPS.
+  - Readahead: a buffered cold read of a 23.6 GB blob runs at 991 MB/s with the default 128 KB and at 2.3 GB/s with
+    4 MB (8 MB is not faster). A cold Qwen3.6-27B Q4_K_M load plus 1 token (mmap, both P100s) takes 20.7 s with 128 KB
+    and 11.1 s with 4 MB; dio takes 10.1 s at any readahead, a warm start 4.2 s. A udev rule
+    (`/etc/udev/rules.d/60-nvme-readahead.rules`) sets 4 MB on every NVMe disk at boot. llama.cpp madvises lazy tensor
+    ranges `MADV_RANDOM`, so the larger readahead does not apply to them.
+  - Temperature (the drive throttles at 81 and 83 C): 26-44 C under fio, the copy and the verify with idle GPUs.
+    Both P100s at ~200 W alone left it at 34-42 C. The P100s plus 5 min of 2.5 GB/s reads took it to 77 C, still
+    rising ~1 C per minute, with no throttle event. Model loads stay far below that; long reads during generation
+    (lazy mode) need a temperature check.
+- 2026-12-10: plan item NVM, Qwen4 on the NVMe (Opus agent, `~/p100-opt/nvm/REPORT.md`).
+  - Cold start on the production line (`dio`, lazy off, all files evicted first): 29.1 s to ready (3 runs 28.4-29.4;
+    ~150 s on the old SATA SSD), tensor load 26.2 s, first token 0.56-0.71 s. Split 1 reads at ~1.75 GB/s, the
+    engram table into host RAM at only ~1.0 GB/s (plan item TBL). mmap with lazy off thrashes, because the files are
+    35.2 GB and the host has 31 GB: cold starts read 36-52 GB, and the first request re-reads the table (first token
+    2.2-2.9 s).
+  - `--lazy-mode auto`, with mmap and with dio. dio + lazy works although the help says lazy needs mmap; the loader
+    maps the lazy tensor in any load mode. Only `per_layer_token_embd` is lazy. All 27 md5s equal production (q4client
+    7/7 and 20 own requests), and so do the MTP drafts and acceptance. Host RAM: RssAnon 1.5 GB instead of 12.5 GB
+    after load, ~11 GB more available. Ready in 15.7 s (mmap) or 16.9 s (dio).
+  - The cost of lazy auto: decode -9 to -10% on short text whose table rows are not cached, -7.3% at 66k depth, -8 to
+    -11% on q4client; repeated text runs at production speed. Per generated token the NVMe gets ~25 single-page
+    random reads (~100 KB, ~1.4k reads/s, ~5-6 MB/s). With mmap the page cache keeps split 1 and pushes the table out
+    (2.6 GB -> 0.26 GB cached), so repeated text goes cold again; with dio the cached table only grows (2.84 GB).
+  - Patch 48 under mmap: free 2 MiB blocks fall from ~15.7 GB to ~0.1 GB, and the requests get 1031 huge-page
+    allocations instead of 2792. Fresh checkpoint 51.4 -> 59.1 ms, follow-up 291 -> 311 ms, 66k prompt-cache save
+    621 -> 782 ms. dio + lazy auto matches production.
+  - Decision: production keeps `dio` + lazy off; dio + lazy auto (one preset line) is the fallback if host RAM runs
+    short. NVMe 41-54 C in all runs (6 min of lazy decode: 45-51 C).
+  - Incident: one start with the router child's literal args (`--hf-repo`, not offline) found unsloth's 2026-12-07
+    replacement of split 1 and started downloading it into the production cache. `refs/main` moved to the new
+    revision, and `--cache-list` stopped listing Qwen4. The agent killed the server and restored `refs/main` to
+    85a51187. A 16.5 GB partial blob and its lock file remain (plan item HFU).
+- 2026-12-10: plan item HFU, on the user's request (`~/p100-opt/hfu/`).
+  - Offline router: `~/llama-serve.sh` sets `LLAMA_ARG_OFFLINE=1` (backup `~/llama-serve.sh.bak-2026-12-10`). A copy
+    of the script on 127.0.0.1:18080 loaded Qwen4: the child process had the variable and kept `--hf-repo`, and the
+    cache stayed byte-identical.
+  - Qwen4 update taken on purpose. `llama download -hf unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M` resumed the 16.5 GB partial
+    blob, finished in ~2 min and moved `refs/main` to 3260a77d. Split 1 now resolves to sha256 d37d1909, which the blob
+    hashes to; split 2 and the mmproj blobs are unchanged.
+  - What changed (gguf-py, per-tensor byte compare): only the MTP block `blk.40` (`nextn_predict_layers` 1,
+    `block_count` 41), 30 of 911 tensors, 0.59 GB. The metadata is identical, and blocks 0-39 are byte-identical.
+  - Production line, old and new split 1 back to back (direct server, same args, no verbose log): q4client md5s 7/7
+    identical (the seeded temperature-1 request too), draft acceptance 0.433 -> 0.545, decode 60.56 -> 69.20 t/s
+    (+14.3%; per request +9.7% to +29.7%). The same set through the offline router: the same md5s and speed. The old
+    snapshot 85a51187 and its split 1 blob were then deleted on the user's request (23.7 GB; Hugging Face still has
+    it under that commit).
