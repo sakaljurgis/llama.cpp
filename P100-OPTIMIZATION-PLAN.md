@@ -36,19 +36,19 @@ SRV_STOCK=~/p100-opt/llama.cpp-stock           # worktree at the base commit b81
 SRV_BUILD=~/p100-opt/llama.cpp/build           # built by ~/p100-opt/build-all.sh, log in ~/p100-opt/build.log
 CUDA=/usr/local/cuda-12.6                      # export PATH=/usr/local/cuda/bin:$PATH; cmake 3.22 (no arch "native"), gcc 11.4, nsys 2024.5.1, nvprof, NCCL 2.30.7, driver 580.173.02
 GPUS="CUDA_VISIBLE_DEVICES=GPU-caf732cd-6831-4ec5-61b0-2e6fc172b1ee,GPU-b86ac28c-57b4-7387-c86f-79fc17819a1a"   # the two P100s; index 2 is a Quadro K2200 display card and must stay excluded
-M=/mnt/hdd/gguf                                # HF cache layout (LLAMA_CACHE), files are symlinks into blobs
+M=/mnt/hdd/gguf                                # HF cache layout (LLAMA_CACHE), files are symlinks into blobs; on the NVMe since 2026-12-10 (item NVM, ~/p100-opt/P100-HARDWARE.md section 3a)
 MODEL_Q4=$M/models--unsloth--Qwen3.8-27B-GGUF/snapshots/4ca720788d1e01f1bff70c033e0d0028fd02e502/Qwen3.8-27B-UD-Q4_K_M.gguf     # 16.5 GB, the measurement model of this plan
 MODEL_Q6=$M/models--unsloth--Qwen3.8-27B-GGUF/snapshots/4ca720788d1e01f1bff70c033e0d0028fd02e502/Qwen3.8-27B-UD-Q6_K.gguf       # 22.0 GB, the model production served on 2026-10-15 (with -ctk/-ctv q8_0, C9)
 MODEL_IQ4=$M/models--unsloth--Qwen3.8-27B-GGUF/snapshots/4ca720788d1e01f1bff70c033e0d0028fd02e502/Qwen3.8-27B-UD-IQ4_XS.gguf    # 14.3 GB (patches 29/30 territory)
 MODEL_GEMMA=$M/models--unsloth--gemma-4-31B-it-GGUF/snapshots/c1ac76e99d5513b141e8adde7288b85c3f9c32ec/gemma-4-31B-it-UD-Q4_K_XL.gguf  # 18.8 GB
-MODEL_MOE=$M/models--unsloth--Qwen3.6-35B-A3B-GGUF/snapshots/a483e9e6cbd595906af30beda3187c2663a1118c/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf  # 22.1 GB MoE (07/08/09 live)
+MODEL_MOE=$M/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf  # 35.2 GB in 2 splits, the production MoE (MTP head updated 2026-12-10, item HFU); Qwen3.6-35B-A3B (07/08/09 live) was deleted 2026-12-10
 SERVER_FLAGS: router `llama serve --host 0.0.0.0 --port 8080 --models-dir /mnt/hdd/gguf --split-mode tensor --cache-ram 16384 --jinja --chat-template-file /mnt/hdd/gguf/chat_template.jinja --reasoning-format deepseek -ngl 99 -c 145000 --parallel 1 -fa on -b 2048 -ub 2048 --no-mmproj-offload -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --draft-p-min 0 --load-mode dio`
               started by ~/llama-serve.sh (as read 2026-10-15, edited by the user 2026-10-07; `--load-mode dio` added 2026-11-11 on the user's request for patch 48 (THP1), backup in ~/p100-opt/thp1/prod/; also sets LLAMA_CACHE=/mnt/hdd/gguf NCCL_P2P_LEVEL=SYS and the GPUS line above); the router child that ran on 2026-10-15 served MODEL_Q6 (the client picks the model from --models-dir). The 2026-09-03 line had -c 160000, F16 KV and --tools all
               production binary: /home/krk/llama.cpp/build/bin/llama (branch `p100-b12212` since 2026-11-11, `p100-b11682` 2026-11-09 to 2026-11-11, `p100-b11436` 2026-10-06 to 2026-11-09; do not touch)
 SUDO=no                                        # no clock/power/persistence/IOMMU changes possible; record and recommend only
 PROD_PAUSE=ask                                 # user 2026-09-03: production was not in use then and agents could stop it. Since 2026-10-15 it is in use again: GPU work needs the user's word that the GPUs are free, and a production process that appears is never stopped (the kvq8 scripts abort instead). No `llama-serve.sh` runs by agents
 NUMERICS=perplexity                            # user 2026-09-03: changes may alter low-order bits if llama-perplexity stays within 0.5% of stock and P100-PATCHES.md documents it
-MODELS=Qwen3.8-27B Q4_K_M (primary for measurements; production runs its Q6_K), Gemma-4 31B UD-Q4_K_XL, Qwen3.6-35B-A3B MoE (secondary)
+MODELS=Qwen3.8-27B Q4_K_M (primary for measurements; production runs its Q6_K), Gemma-4 31B UD-Q4_K_XL, Qwen4-35B-A3B MoE (production since 2026-12-04). On disk since 2026-12-10: Qwen4-35B-A3B, Qwen3.8-27B (3 snapshots, 6 quants), gemma-4-31B, gemma-4-12b, Qwen3.5-9B Q6_K/BF16; the Qwen3.6 models are deleted
 ```
 
 Server rule from the user: do not change settings or files on krk-lab outside `~/p100-opt/`

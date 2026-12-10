@@ -2595,3 +2595,9 @@ on `qwen35` that the kill switches above do not explain points here first.
     (+14.3%; per request +9.7% to +29.7%). The same set through the offline router: the same md5s and speed. The old
     snapshot 85a51187 and its split 1 blob were then deleted on the user's request (23.7 GB; Hugging Face still has
     it under that commit).
+- 2026-12-10: model cleanup on krk-lab, on the user's request. Deleted Qwen3.6-27B (Q4_K_M, Q6_K) and Qwen3.6-35B-A3B
+  (UD-Q4_K_M), 60 GB; nothing in the presets file or the serve script used them. The plan's `MODEL_MOE` now points to
+  Qwen4-35B-A3B. The router lists 6 models: Qwen4-35B-A3B Q4_K_M, Qwen3.8-27B Q6_K, gemma-4-31B Q4_K_XL, gemma-4-12b
+  Q4_0, Qwen3.5-9B Q6_K and BF16. Qwen3.8-27B keeps all 3 snapshots and 6 quants. `/mnt/hdd`: 294 GB used, 165 GB
+  free. Reports on krk-lab: `~/p100-opt/nvme-test/REPORT.md` (migration, fio, readahead, heat) and
+  `~/p100-opt/hfu/REPORT.md` (offline router, Qwen4 update); storage section 3a added to `~/p100-opt/P100-HARDWARE.md`.
