@@ -207,6 +207,11 @@ is picked up automatically. In `~/llama-models.ini` since 2026-12-04:
   the production line: temp-0 and seeded outputs identical (q4client 7/7), draft acceptance 0.433 -> 0.545, MTP decode
   60.6 -> 69.2 t/s (+14.3%). The old snapshot 85a51187 was deleted from the cache on 2026-12-10 (Hugging Face still
   has it under that commit).
+- UD-Q4_K_XL is on disk as an option (plan item Q4Q, `~/p100-opt/q4q/REPORT.md`, 2026-12-11). It is in
+  `~/llama-models.ini` as `unsloth/Qwen4-35B-A3B-GGUF:Q4_K_XL`: the line above with `-c 157696`, verified with a 145k
+  fill (432 MiB free per card). It is not better than Q4_K_M: MTP decode 3.6% slower (draft acceptance 0.517 against
+  0.545 with the same MTP head), wikitext perplexity 0.19% higher, equal speed without MTP, and 15% less context.
+  Q4_K_M stays the production model. Split 2 of both quants is the same IQ4_NL table file, stored once.
 - Tool calls (plan item TC, `~/p100-opt/tc/REPORT.md`): the GGUF's own template is fine for a coding harness with
   OpenAI-style tools and `tool_choice` auto or absent.
   - llama.cpp detects it as the Qwen3-Coder XML format; the user's Qwen3.8 template file uses the same parser.

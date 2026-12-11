@@ -2601,3 +2601,16 @@ on `qwen35` that the kill switches above do not explain points here first.
   Q4_0, Qwen3.5-9B Q6_K and BF16. Qwen3.8-27B keeps all 3 snapshots and 6 quants. `/mnt/hdd`: 294 GB used, 165 GB
   free. Reports on krk-lab: `~/p100-opt/nvme-test/REPORT.md` (migration, fio, readahead, heat) and
   `~/p100-opt/hfu/REPORT.md` (offline router, Qwen4 update); storage section 3a added to `~/p100-opt/P100-HARDWARE.md`.
+- 2026-12-11: plan item Q4Q, on the user's request (Opus agent, `~/p100-opt/q4q/REPORT.md`).
+  - Estimate first, from the GGUF headers (HTTP range reads) and the `-sm tensor` split rules in `src/llama-model.cpp`.
+    Maximum `-c` with MTP and q8_0 KV: ~165k for UD-Q4_K_XL, ~90k for UD-Q5_K_XL, ~55k for UD-Q6_K, ~27k for
+    UD-Q6_K_XL (plan item Q4Q).
+  - UD-Q4_K_XL downloaded with `llama download -hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL`. Only split 1 came over the
+    network (24.7 GB, sha256 df7f699d verified). Split 2 links to the existing IQ4_NL table blob, which has the same
+    sha256. `/mnt/hdd`: 142 GB free.
+  - Measured against Q4_K_M on the production line. `-c 157696` verified (432 MiB free per card at the peak of a 145k
+    fill). MTP decode 66.58 against 69.03 t/s (-3.6%, acceptance 0.517 against 0.545). Without MTP the speed is equal.
+    Perplexity on wiki.test (145 chunks, paired): 6.6515 against 6.6392 (+0.19%, 95% CI excludes 0).
+  - `~/llama-models.ini` gained the section `[unsloth/Qwen4-35B-A3B-GGUF:Q4_K_XL]`: the Q4_K_M line with
+    `c = 157696`. The other sections did not change. Backups are in `~/p100-opt/q4q/`, and a router dry run on
+    127.0.0.1:18080 showed the merged arguments. Production stays on Q4_K_M.
