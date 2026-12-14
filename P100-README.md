@@ -1,13 +1,16 @@
 # P100 quick reference (2x Tesla P100 on krk-lab)
 
-Branch `p100-b12974` = upstream master at 72a780e6a (tag b12974) + the shinbunbun P100 patch set
-(01-30; 03, 04, 06, 08, 24 and 25 dropped as superseded, 09, 22 and 28 deferred) + the philpax meta-backend
+Branch `p100-b13263` = upstream master at 0c3b20525 (tag b13263) + the shinbunbun P100 patch set
+(01-30; 03, 04, 06, 08, 23, 24 and 25 dropped as superseded, 09, 22 and 28 deferred) + the philpax meta-backend
 gist + local patches `p100x` 31-50. Measured on the box against a stock build of the same base (b12949;
 b12974 is level with it on the Q6_K production line): Qwen3.8-27B UD-Q4_K_M tg 33.67 vs 23.19 t/s (1.45x),
 pp2048 472 vs 465 t/s at `-ub 2048`; Gemma 4 31B UD-Q4_K_XL tg 29.7 vs 19.0 t/s (1.57x); MTP chat on the
 production line 43-55 t/s (stock 30-41). b12974 brings Qwen4-35B-A3B support (#33626): brought up on
 2026-12-04 (section 3a), perplexity equal to stock, tg128 +2.2% and MTP chat 14-22% faster than stock with
-identical output. The previous branch `p100-b12949` is kept unchanged as the fallback; it cannot load Qwen4.
+identical output. b13263 (2026-12-14) is 2.0% slower than b12974 on the Qwen4 production line because
+upstream changed Qwen4's MTP acceptance (0.545 -> 0.515), and level on the 27B line; production stays on
+`p100-b12974` until switched. `p100-b12974` and `p100-b12949` are kept unchanged as fallbacks; b12949 cannot
+load Qwen4.
 
 Docs: `P100-PATCHES.md` (what every patch does, knobs, rebase recipe, test checklist),
 `P100-OPTIMIZATION-PLAN.md` (measurements; section 0.1 machines and paths, section 7 the recommended
@@ -19,9 +22,9 @@ production configuration, section 5 the gotchas, roadmap "Deferred code items" f
 ```sh
 cd /home/krk/llama.cpp
 git status                                     # clean first; stash or commit anything local
-git fetch origin p100-b12974:p100-b12974       # origin = github.com/sakaljurgis/llama.cpp (https)
-git switch p100-b12974
-mv build build-p100-b12949                     # keep the old binaries as a fallback
+git fetch origin p100-b13263:p100-b13263       # origin = github.com/sakaljurgis/llama.cpp (https)
+git switch p100-b13263
+mv build build-p100-b12974                     # keep the old binaries as a fallback
 export PATH=/usr/local/cuda/bin:$PATH LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 -DGGML_CUDA_NCCL=ON -DLLAMA_OPENSSL=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release -j14
@@ -29,7 +32,7 @@ cmake --build build --config Release -j14
 
 Same flags as `~/llama-build.txt` plus an explicit Release. cmake 3.22 needs the explicit arch 60
 (no `native`). NCCL is required (`libnccl-dev` is installed). About 10-15 minutes at `-j14`.
-Fallback at any time: `mv build build-p100-b12974 && mv build-p100-b12949 build`.
+Fallback at any time: `mv build build-p100-b13263 && mv build-p100-b12974 build`.
 
 ## 2. Smoke test before serving (5 minutes)
 
@@ -92,6 +95,11 @@ Stale comment lines in the script: draft width 4 and `ngram-mod` were measured a
 Do not add `-ctkd q8_0 -ctvd q8_0` (MTP draft KV in q8_0): on b11682 it loads with 482 MiB more per card
 and kills the server on its first request at `-c 145000`.
 
+What b13263 changes at the serving level: on the Qwen4 line upstream changed the numerics and the MTP
+acceptance (perplexity 6.5656 -> 6.5768, acceptance 0.545 -> 0.515), so decode is 2.0% slower than on b12974
+while each verify step is 1.8% faster; the 27B line has identical output and speed (-0.4% with MTP). VRAM +12
+MiB per card at the peak of the 186k line. Patch 23 is gone (upstream's GDN prologue fusion replaces it, but
+does not fire under `-sm tensor`).
 What b12974 changes at the serving level: nothing for this line. It adds Qwen4-35B-A3B (#33626), and
 upstream's flat concat kernel replaces patch 04. On this line the outputs equal b12949's (greedy, perplexity,
 MTP smoke), and the speed and the VRAM are the same. Without MTP, a prompt batch of 126-252 tokens is 0.25%

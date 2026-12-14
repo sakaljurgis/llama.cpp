@@ -20,7 +20,7 @@ Every patch also carries its reasoning in the comments it adds to the source.
 
 ## Branch layout
 
-- Base: upstream `master` at `72a780e6a` (tag `b12974`, master of 2026-12-04).
+- Base: upstream `master` at `0c3b20525` (tag `b13263`, master of 2026-12-14).
 - One commit per patch, subject `p100: NN-name`, in the original numeric order.
   Order matters: several patches touch the same lines and later ones build on earlier ones.
 - Commits after the patch series: the meta backend gist, this document, and local patches
@@ -28,17 +28,18 @@ Every patch also carries its reasoning in the comments it adds to the source.
   with the upstream patch repo's 01-30 (see "Local patches" below). 09, 22 and 28 are not on the
   branch (deferred, see below); 03, 06 and 08 were dropped (superseded upstream, see below), 24
   and 25 on b12949 (superseded by upstream's in-place recurrent states, see the b12949 rebase section), and
-  04 on b12974 (superseded by upstream's flat concat kernel, see the b12974 rebase section).
+  04 on b12974 (superseded by upstream's flat concat kernel, see the b12974 rebase section), 23 on b13263
+  (superseded by upstream's GDN prologue fusion, see the b13263 rebase section).
 - Patch 19 includes the float4 pre-add written on 2026-11-12 as `p100x: 19b-pre-add-float4` (section
   19b). It was folded into 19 on b12949; two of its hunks sit in 40 and 46, which introduce the code they
   extend.
 - One branch per upstream base, named `p100-b<build>` (`p100-b10133`, `p100-b10630`,
-  `p100-b10758`, `p100-b11436`, `p100-b11682`, `p100-b12212`, `p100-b12949`, `p100-b12974`). A rebase starts
+  `p100-b10758`, `p100-b11436`, `p100-b11682`, `p100-b12212`, `p100-b12949`, `p100-b12974`, `p100-b13263`). A rebase starts
   a new branch and leaves the old one untouched, so every build stays available for recovery. This document
-  describes `p100-b12974`; what the rebase from `p100-b12949` changed is in "Rebase onto 72a780e6a (b12974)"
+  describes `p100-b13263`; what the rebase from `p100-b12974` changed is in "Rebase onto 0c3b20525 (b13263)"
   below.
 
-## Status per patch (against 72a780e6a)
+## Status per patch (against 0c3b20525)
 
 Scope tags are from the patch repo. "Fires" says whether the patch does anything for the
 models listed above; inert patches are kept to stay close to the upstream patch set.
@@ -52,20 +53,20 @@ models listed above; inert patches are kept to stay close to the upstream patch 
 | 07 | mmvq-moe-rows-sm60 | all archs | clean | MoE only |
 | 08 | mmvq-mmid-batch-sm60 | pre-Volta | **dropped** (b11682, superseded by #27828, see the rebase section) | MoE only |
 | 09 | mmvq-nwarps-small-k-sm60 | pre-Turing | **deferred** (see below) | MoE only |
-| 10 | mmvq-q8-1-activation-cache | CUDA | moved (b11682, #30420: initializers only); moved (b12949, #32533: `quantize_row_q8_1_cuda` signature) | yes |
+| 10 | mmvq-q8-1-activation-cache | CUDA | moved (b11682, #30420: initializers only); moved (b12949, #32533: `quantize_row_q8_1_cuda` signature); moved (b13263, #34122: upstream's lookup of q8_1 rows written by RMS_NORM runs first) | yes |
 | 11 | penalties-direct | host | clean | yes (CPU sampling with penalties) |
 | 12 | mmvq-f16-sm60 | sm_60 | clean | Q4_1 only, inert for K-quants |
 | 13 | sampler-prefilter | host | fixed (see below); moved (b11436, #27694) | yes (CPU sampling) |
 | 14 | getrows-narrow-rows | CUDA | clean | with 15 |
-| 15 | mtp-draft-vocab | model | moved (b11682, #29600); fixed (b12949, #32669: weight scales in `w_scales`) | off unless `LLAMA_MTP_DRAFT_VOCAB` is set |
+| 15 | mtp-draft-vocab | model | moved (b11682, #29600); fixed (b12949, #32669: weight scales in `w_scales`); moved (b13263, #29143: only when the GGUF has no `d2t` trim of its own) | off unless `LLAMA_MTP_DRAFT_VOCAB` is set |
 | 16 | cpy-fastdiv | CUDA | clean | yes |
 | 17 | norm-register-cache | CUDA | moved (b11436, #29393); rewritten (b11682, #28175); rewritten (b12212, #29720: the cache is now in the scalar path only); moved (b12949, #32135: kernel templated on the data type) | since 19b only on rows the #29720 float4 path refuses (Qwen3.8-27B: no scalar norm launch at decode or pp); 19's pre-add norms with `GGML_CUDA_PRE_ADD_SCALAR=1` |
-| 18 | fuse-sibling-nodes | CUDA | moved (b11682, #29807); fused L2_NORM refuses ne2/ne3 > 65535; moved (b12949, #33087: fusion code in `fusion.cu`) | practically no: the CPY part does not fire at tg, and with MTP it merged the conv-snapshot CPYs that #30878/#31660 replaced on b12212 (0 per verify step, b11682: 48; b12949: 0, the CPY counts per verify step equal stock's); the L2_NORM part is dead on qwen35 since #28068 |
-| 19 | fuse-pre-add-rms-norm | CUDA | moved (b11436, #29393); rewritten (b11682, #28175); rewritten (b12212, #29720), then not bit-identical to stock (rebase section) until 19b (2026-11-12, `p100x: 19b-pre-add-float4`: float4 pre-add, bit-identical to stock again); 19b folded in and moved (b12949, #32135, #33087) | yes |
+| 18 | fuse-sibling-nodes | CUDA | moved (b11682, #29807); fused L2_NORM refuses ne2/ne3 > 65535; moved (b12949, #33087: fusion code in `fusion.cu`); moved (b13263, #34052: next to `ggml_cuda_try_fuse_hc_weights`) | practically no: the CPY part does not fire at tg, and with MTP it merged the conv-snapshot CPYs that #30878/#31660 replaced on b12212 (0 per verify step, b11682: 48; b12949: 0, the CPY counts per verify step equal stock's); the L2_NORM part is dead on qwen35 since #28068 |
+| 19 | fuse-pre-add-rms-norm | CUDA | moved (b11436, #29393); rewritten (b11682, #28175); rewritten (b12212, #29720), then not bit-identical to stock (rebase section) until 19b (2026-11-12, `p100x: 19b-pre-add-float4`: float4 pre-add, bit-identical to stock again); 19b folded in and moved (b12949, #32135, #33087); moved (b13263, #34122: the kernel carries both the pre-add and the q8_1 output) | yes |
 | 20 | fuse-add-unary-mul | CUDA (delta-net) | moved (b12949, #33087) | qwen35 |
-| 21 | sched-reset-lazy | host | fixed (b12949, #30685: a third per-entry array) | yes |
+| 21 | sched-reset-lazy | host | fixed (b12949, #30685: a third per-entry array); moved (b13263, #34398: the one-time init is upstream's own now) | yes |
 | 22 | decode-sched-slots | host | **deferred** (see below) | speculative decoding only |
-| 23 | fuse-gdn-beta-sigmoid | CUDA (delta-net) | fixed (b11682, #29353); moved (b12949, #31669 GDN replay, #33087) | qwen35 at plain decode (-0.45% tg without it); with MTP it fires too (0 SIGMOIDs per verify step against 48) but the production line is unchanged within noise |
+| 23 | fuse-gdn-beta-sigmoid | CUDA (delta-net) | fixed (b11682, #29353); moved (b12949, #31669 GDN replay, #33087); **dropped** (b13263, superseded by #33868: the GDN prologue fusion, which does not fire under `-sm tensor`, see the rebase section) | - |
 | 24 | fuse-gdn-state-gather | CUDA (delta-net) | **dropped** (b12949, superseded by #28841/#30139: the states are read in place, see the rebase section) | - |
 | 25 | gdn-gather-single-snapshot | CUDA (delta-net) | **dropped** (b12949, with 24) | - |
 | 26 | cpy-fused-rows | CUDA | clean | yes |
@@ -153,12 +154,100 @@ On b12949 24 was dropped: since #28841/#30139 the GDN reads its state as a view 
 no state GET_ROWS left to fold (see "Rebase onto ee4671584 (b12949)"). 23 was moved into `fusion.cu`
 (#33087) and onto the replay kernel of #31669.
 
+On b13263 23 was dropped: #33868 folds the beta SIGMOID, the q/k norms and the gate into the GDN kernel
+itself. Under `-sm tensor` neither fusion fires on Qwen4, and upstream's does not fire on the 27B where 23 did
+(see "Rebase onto 0c3b20525 (b13263)").
+
 ### 28 top-k-partial
 
 Conflicts with upstream #27466 (`f8dbcd618`, "ROCm: add radix TOP_K for long rows"), which
 rewrote most of `top-k.cu`; the conflict is one block covering the whole region 28 edits. Only
 used with GPU (backend) sampling, which is off here, so deferred on 2026-09-02 instead of
 re-implemented. Revisit if GPU sampling is switched on.
+
+## Rebase onto 0c3b20525 (b13263)
+
+2026-12-14: `p100-b12974` (`3013ec057`) rebased onto `0c3b20525` (tag b13263, 289 upstream commits) as
+`p100-b13263`. Eleven commits conflicted: 23 was dropped, 10, 15, 18, 19, 21, 31, 37, 40, 42 and 46 were
+resolved. The branch has 90 commits. `git range-diff` shows every other commit as `=` or with context-only
+changes (12, 27, 32, 33, 48). One clean merge was wrong (46, found in validation and fixed in the commit).
+
+- 23 (`fuse-gdn-beta-sigmoid`): dropped. #33868 (`4f9c6e7bf`) folds the q/k RMS_NORM + SCALE, the gate
+  ADD -> SOFTPLUS -> MUL and SIGMOID(beta) into the GDN kernel (`ggml_cuda_try_fuse_gdn_prologue`, matched at
+  the RMS_NORM, before 23's rule). `GGML_CUDA_DISABLE_FUSE_GDN_BETA` went with it. Census: the prologue does
+  not fire under `-sm tensor` on qwen35 or qwen4exp, with or without MTP: the per-device graph puts the
+  alpha/beta MUL_MATs between the q/k norms and the gate ADD, so the pattern never matches. So the beta
+  SIGMOID is a separate launch again. Qwen3.8-27B: +48 SIGMOID launches per token per card (+77 us of 39 ms,
+  tg128 25.11 against 25.11). Qwen4: no change, 23 did not fire there either. Bringing 23 back for the
+  `-sm tensor` case is worth under 0.2% on the 27B; not done.
+- 10 (`mmvq.cu`): #34122 (`8d406b03c`) lets RMS_NORM*w write the q8_1 rows of the matmuls that read it
+  (`TAG_CONVERT_SCRATCH`, `ggml_cuda_convert_lookup`). Resolved as: upstream's lookup first; on a miss, 10's
+  cache, then the per-call quantize. Census: #34122 never fires on either model under `-sm tensor` (every
+  `rms_norm_f32` launch has `T_convert = void`, on stock too), so quantize_q8_1 stays at 10's counts: Qwen4
+  403 per token per card against stock's 533, the 27B 80 against 497.
+- 19, 40, 42, 46 (`norm.cu`): #34122 adds a `T_convert` template parameter and a `rms_norm_convert_dst`
+  argument to the kernel, launch helper and dispatch that 19 (pre-add), 40/42 (register cache sizes) and 46
+  (`grid_loop`) extend. The kernel carries both. 19's pre-add path asserts that no q8_1 output is asked for: a
+  residual norm fused with its ADD writes no q8_1 rows, and its matmuls quantize through 10's cache. No cost,
+  since #34122 does not fire under `-sm tensor`. `-o RMS_NORM` 121/121, equal to stock.
+- 46 (`gated_delta_net.cu`): merged clean but was wrong. #33868 launches its prologue kernel from
+  `launch_gated_delta_net_cols` with the file constant `gdn_cols_per_warp` (4). 46 templates that launcher on
+  `cols_per_warp` and sizes the grid with it, so at one column per warp (Pascal, up to 2 tokens, no replay) a
+  one-column grid ran the four-column kernel, which wrote into the neighbouring heads' state and output. Fixed
+  in 46: the prologue launch takes `cols_per_warp`. Only test-backend-ops (`GDN_PROLOGUE` 9/10, 10/10 with the
+  fix at the default, 1 and 4) and `-sm none` / `-sm layer` decodes (garbage on Qwen3.5-9B, an illegal address
+  on Qwen4 with layer split) caught it; the production lines never reach the prologue.
+- 15 (`qwen35.cpp`, `qwen35moe.cpp`): #29143 (`04b24aa53`) adds a `d2t` draft-vocabulary trim for MTP heads
+  that ship one in the GGUF. Upstream's branch runs first; 15's trim only when the GGUF has no `d2t`.
+- 18 (`fusion.cu`): #34052 (`e4a2ac751`) added `ggml_cuda_try_fuse_hc_weights` where 18's sibling-fusion
+  functions sit; both kept.
+- 21 (`ggml-backend.cpp`): #34398 (`2ce91a907`) grows the scheduler in place.
+  `ggml_backend_sched_set_graph_size` initialises the per-node arrays at creation and on every grow, so 21's
+  one-time memset in `ggml_backend_sched_new` is gone; the lazy reset is unchanged. #33256 (a host weight copy
+  per split) merged clean next to 21.
+- 31, 37 (`server-context.cpp`): #34101 (`882eca0e0`) thins old checkpoints by the min-step spacing. 31's
+  adopt check runs before the thinning; 37 recycles the buffers the new thinning loop erases (its overflow and
+  supersede recycles merged clean).
+- Other changes that reach the production models: qwen4exp's MTP hidden input normalized over the full
+  hc*n_embd width (#33778, `0a069810e`) and `eh_proj` as one matmul (#33702); the hyper-connection fusions
+  #34052 and #33707 (Qwen4: 79 SIGMOID and 79 scale launches per token fewer, on stock and on the branch).
+- Stock test-backend-ops `-o MUL_MAT` aborts on sm_60 (`GGML_ASSERT(convert_func != nullptr)`: new nvfp4 and
+  non-contiguous quantized cases reach cuBLAS without a converter). The branch's default routing does not hit
+  it; `GGML_CUDA_MMVQ_MAX_COLS_SM60=8` (so the stock-math set) and 44's forced-chunk check do. Filter for both:
+  `-p "^type_a=(?!nvfp4|f8_e4m3).*k_v=0,"`. check6's `fa-shape` uses `ggml_prec_set_acc` now
+  (`ggml_flash_attn_ext_set_prec` is gone upstream).
+
+Validation on krk-lab, 2026-12-14 (Opus agent, report `~/p100-opt/r13263/REPORT.md`). Arms: new =
+`p100-b13263` before the 46 fix (`d70bfc5ab`), fix = new with it, up = stock `0c3b20525`, prev = the
+production code (`p100-b12974`), sw5 = new with the five stock-math switches. Models: the Qwen4-35B-A3B
+UD-Q4_K_M production line (`-c 186368`, `-sm tensor`, q8_0 KV, ub 1024, MTP) and Qwen3.8-27B UD-Q6_K
+(snapshot 4af51b35).
+
+- Builds: 0 warnings. test-backend-ops 23694/23694 per card with the fix (b12974: 22495; new: 23693, the
+  `GDN_PROLOGUE` case). test-llama-archs 608 cases, 3/3 runs. check6: default = the b12949 values, legacy
+  mode = stock. Per op, new = up: RMS_NORM, GATED_DELTA_NET, SSM_CONV_STATE, FLASH_ATTN_EXT, CONCAT, and
+  MUL_MAT with the filter above (2443). 44's chunk check 2443/2443 at `CHUNK_ROWS` 8, 32, 128 and 1440. A16K
+  check: 0 lines.
+- Qwen4 against stock: sw5 = up in q4client 7/7 (md5 and acceptance 1025/1991). g2client 8/9: request 3 is a
+  chat follow-up served from a restored checkpoint, which 31 decodes as one batch; with
+  `LLAMA_SERVER_CKPT_LEGACY=1` added, sw5 = up 9/9 (test checklist). Perplexity (wikitext-2, 20 chunks, F16
+  KV) 6.5768 in up, new, sw5 and fix, all 20 chunks equal; q8_0 KV 6.5780 in up and new.
+- Qwen4 against prev: q4client 2/7 identical. Upstream changed the model's numerics: stock b13263 against
+  stock b12974 (both with the switches) 1/7 identical, perplexity 6.5656 -> 6.5768 (F16 KV; q8_0 6.5697 ->
+  6.5780), MTP acceptance on q4client 0.545 -> 0.515 (new and up alike).
+- 27B: all arms equal (greedy short and long, perplexity 6.0617, the production line's q4client and g2client
+  hashes); MTP smoke sw5 = up 4/4, new = prev 4/4.
+- Speed, new against prev. Qwen4 production line 67.5 against 69.0 t/s (-2.0%, stock 56.7): all from the
+  acceptance, since a verify step takes 37.37 against 38.05 ms (new 1.8% faster). Qwen4 without MTP (fix,
+  llama-bench, 4 loads each): pp512 1071.7 against 1032.9 (+3.8%), tg128 44.11 against 45.76 (-3.6%, up to 5%
+  from load to load; stock 42.74, -6.6%), untraced server decode 40.90 against 39.77 (+2.8%). The census has
+  fix at -6.1% launches and -1.4% GPU time per token, so the tg128 loss points at host-side cost per token in
+  b13263; not investigated. 27B: MTP smoke 48.78 against 48.95 (-0.4%), production line -0.4%, pp2048 472.07
+  against 471.04, tg128 25.11 against 25.11.
+- VRAM, Qwen4 at `-c 186368`: +8 MiB after load, +12 MiB at the peak (15833 against 15821 MiB per card, 551
+  MiB free). The 64k needle is found.
+- Checkpoints (31, 37): Qwen4 6 reused / 22 created, as prev; 27B 3 / 21, as prev; 27B follow-ups (J4) 1.170
+  against 1.174 s, 16/16. 0 errors in the 36 server logs.
 
 ## Rebase onto 72a780e6a (b12974)
 
@@ -1640,6 +1729,10 @@ texts and acceptance as `GGML_CUDA_GDN_COLS_PER_WARP=4`); tg128 unchanged (Q4_K_
 both cards, also with the override at 1 and at 4; `test-llama-archs` 3/3. Measured only for Qwen3.8-27B's
 shape: KDA, other head sizes and n_seqs > 1 get the same rule unmeasured, as before.
 
+b13263: #33868 launches its GDN prologue kernel from the launcher 46 templates on the column count. The merge
+was clean but kept upstream's constant (4 columns) in that launch, on 46's one-column grid; fixed in the
+commit (rebase section). The production lines never reach the prologue (`-sm tensor`).
+
 ### 47 state-prefault
 
 `common/common.h`, `common/common.cpp`, `tools/server/server-task.cpp` (+28/-4). Written on b12212 for
@@ -1904,7 +1997,6 @@ list only its definition and the call inside `ggml_backend_meta_simple_tensor_en
 | `GGML_CUDA_DISABLE_FUSE_PRE_ADD` | 19 | kill switch |
 | `GGML_CUDA_PRE_ADD_SCALAR=1` | 19 (from 19b) | kill switch for the float4 pre-add (19's pre-add back on the scalar kernel of b12212: its summation order, not bit-identical to stock) |
 | `GGML_CUDA_DISABLE_FUSE_ADD_UNARY_MUL` | 20 | kill switch |
-| `GGML_CUDA_DISABLE_FUSE_GDN_BETA` | 23 | kill switch (`GGML_CUDA_DISABLE_FUSE_GDN_GATHER` went with 24 on b12949) |
 | `GGML_CUDA_DISABLE_CPY_ROWS` | 26 | kill switch |
 | `GGML_CUDA_DISABLE_CONCAT_ROWS` | 27 | kill switch (`GGML_CUDA_DISABLE_FUSE_CONCAT_GATHER` went with 27's fold on b12949) |
 | `GGML_CUDA_DISABLE_TOP_K_PARTIAL` | 28 | kill switch (not on the branch) |
@@ -2019,6 +2111,11 @@ Since #33087 (b12949) the CUDA fusion rules live in `ggml/src/ggml-cuda/fusion.c
 merges clean into what is left of `ggml-cuda.cu` can be dead code: grep both files for every patched rule
 after a rebase.
 
+A clean merge can still be wrong when new upstream code uses a name that a patch changed. On b13263
+upstream's GDN prologue launch used the file constant `gdn_cols_per_warp` inside the launcher that 46 templates
+on `cols_per_warp` (rebase section). The production lines (`-sm tensor`) never ran that kernel; only the full
+test-backend-ops did. So run the full suite on the GPUs every time, not only the production lines.
+
 Then update the "Base:" line and the status table, and run the test checklist. Also check
 whether upstream retuned values a patch overrides (02, 05, 07, 08 change constants that
 upstream tunes for newer hardware).
@@ -2034,8 +2131,8 @@ git format-patch --no-numbered --zero-commit -o patches/ <base>..p100-b<build>
 ```sh
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/bin/test-backend-ops                       # b12974: 22495 tests per card, 0 failures (b12949: 22438)
-./build/bin/test-llama-archs                       # every arch through -sm tensor on the GPUs (meta backend); b12974: 604 cases, qwen4exp included (b12212: 570)
+./build/bin/test-backend-ops                       # b13263: 23694 tests per card, 0 failures (b12974: 22495)
+./build/bin/test-llama-archs                       # every arch through -sm tensor on the GPUs (meta backend); b13263: 608 cases (b12974: 604, qwen4exp included)
 ./build/bin/llama-bench -m <model> -ngl 99 -sm tensor -p 512 -n 64   # compare with stock master
 ~/p100-opt/c2/check6.sh                            # GQA 6 tile path of 36/38 (no test-backend-ops case)
 ```
@@ -2072,7 +2169,10 @@ GGML_CUDA_MMVQ_MAX_COLS_SM60=8 GGML_CUDA_MMVF_PASCAL_LEGACY=1`. The third switch
 from 2026-12-04 (SW3S): the earlier checks never contained a batch of 9-64 tokens, while the server's MTP smoke did. The
 fifth (patch 50) dates from the Qwen4 bring-up the same day: on Qwen3.8 four switches already reproduced stock, on
 Qwen4-35B-A3B they did not (request 0 differed at byte 315) and five do (all 7 requests). From b12212 until 19b the
-set also needed `GGML_CUDA_DISABLE_FUSE_PRE_ADD=1`. With the switches
+set also needed `GGML_CUDA_DISABLE_FUSE_PRE_ADD=1`. For server runs with follow-up requests (a chat
+continued from a restored checkpoint) add `LLAMA_SERVER_CKPT_LEGACY=1`: patch 31 decodes the follow-up as
+one batch where upstream decodes several, which can change a near-tied token (b13263: request 3 of g2client).
+Stock `test-backend-ops -o MUL_MAT` aborts on sm_60 since b13263, also with the switches (rebase section). With the switches
 set the output is expected to be identical to the last token, not just similar, and any
 divergence is a bug; bisect at runtime with the kill switches above (start with `GGML_CUDA_DISABLE_FUSION=1` on both builds,
 since it turns off stock's fusions too, then `LLAMA_SAMPLER_PREFILTER=0`) before rebuilding anything. Without the switch the Q4_K path
@@ -2614,3 +2714,12 @@ on `qwen35` that the kill switches above do not explain points here first.
   - `~/llama-models.ini` gained the section `[unsloth/Qwen4-35B-A3B-GGUF:Q4_K_XL]`: the Q4_K_M line with
     `c = 157696`. The other sections did not change. Backups are in `~/p100-opt/q4q/`, and a router dry run on
     127.0.0.1:18080 showed the merged arguments. Production stays on Q4_K_M.
+- 2026-12-14: rebase onto `0c3b20525` (tag b13263, 289 upstream commits) as `p100-b13263`. 23 dropped as
+  superseded by #33868 (GDN prologue fusion); 10, 15, 18, 19, 21, 31, 37, 40, 42 and 46 resolved; 46 fixed
+  after validation (upstream's prologue launch ran 4 columns per warp on 46's one-column grid). Validated on
+  krk-lab by an Opus agent (`~/p100-opt/r13263/REPORT.md`, section "Rebase onto 0c3b20525 (b13263)"): 0
+  warnings, test-backend-ops 23694 per card, test-llama-archs 608; with the five switches the Qwen4 production
+  line equals stock (plus `LLAMA_SERVER_CKPT_LEGACY=1` on follow-ups); the 27B line equals the production
+  code. Upstream changed Qwen4's numerics and MTP acceptance (0.545 -> 0.515 on q4client), so the Qwen4
+  production line is 2.0% slower than `p100-b12974` although a verify step is 1.8% faster; the 27B line is
+  level. Production not switched.
