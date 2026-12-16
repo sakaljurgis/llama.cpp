@@ -2,13 +2,13 @@
 
 Branch `p100-b13263` = upstream master at 0c3b20525 (tag b13263) + the shinbunbun P100 patch set
 (01-30; 03, 04, 06, 08, 23, 24 and 25 dropped as superseded, 09, 22 and 28 deferred) + the philpax meta-backend
-gist + local patches `p100x` 31-50. Measured on the box against a stock build of the same base (b12949;
+gist + local patches `p100x` 31-51. Measured on the box against a stock build of the same base (b12949;
 b12974 is level with it on the Q6_K production line): Qwen3.8-27B UD-Q4_K_M tg 33.67 vs 23.19 t/s (1.45x),
 pp2048 472 vs 465 t/s at `-ub 2048`; Gemma 4 31B UD-Q4_K_XL tg 29.7 vs 19.0 t/s (1.57x); MTP chat on the
 production line 43-55 t/s (stock 30-41). b12974 brings Qwen4-35B-A3B support (#33626): brought up on
 2026-12-04 (section 3a), perplexity equal to stock, tg128 +2.2% and MTP chat 14-22% faster than stock with
-identical output. b13263 (2026-12-14) is 2.0% slower than b12974 on the Qwen4 production line because
-upstream changed Qwen4's MTP acceptance (0.545 -> 0.515), and level on the 27B line; production stays on
+identical output. b13263 (2026-12-14) is level with b12974 on both production lines since patch 51
+(2026-12-16), which undoes an upstream change that cost Qwen4 about 2% of MTP decode; production stays on
 `p100-b12974` until switched. `p100-b12974` and `p100-b12949` are kept unchanged as fallbacks; b12949 cannot
 load Qwen4.
 
@@ -95,9 +95,10 @@ Stale comment lines in the script: draft width 4 and `ngram-mod` were measured a
 Do not add `-ctkd q8_0 -ctvd q8_0` (MTP draft KV in q8_0): on b11682 it loads with 482 MiB more per card
 and kills the server on its first request at `-c 145000`.
 
-What b13263 changes at the serving level: on the Qwen4 line upstream changed the numerics and the MTP
-acceptance (perplexity 6.5656 -> 6.5768, acceptance 0.545 -> 0.515), so decode is 2.0% slower than on b12974
-while each verify step is 1.8% faster; the 27B line has identical output and speed (-0.4% with MTP). VRAM +12
+What b13263 changes at the serving level: on the Qwen4 line upstream changed the numerics (perplexity
+6.5656 -> 6.5768) and the MTP acceptance (192 prompts: 0.590 -> 0.559 greedy, 0.464 -> 0.445 sampled). Patch 51
+undoes the larger part of the acceptance loss (0.578 and 0.458), so decode is level with b12974 (t/s 1.005 and
+1.010, within the noise); the 27B line has identical output and speed (-0.4% with MTP). VRAM +12
 MiB per card at the peak of the 186k line. Patch 23 is gone (upstream's GDN prologue fusion replaces it, but
 does not fire under `-sm tensor`).
 What b12974 changes at the serving level: nothing for this line. It adds Qwen4-35B-A3B (#33626), and
@@ -261,6 +262,7 @@ anything looks off, serve with that variable set (costs ~8% tg) and note it.
 | any fusion suspicion | `GGML_CUDA_DISABLE_FUSION=1` (all CUDA fusion rules, upstream and patched) |
 | the meta-backend assert returns | `LLAMA_GRAPH_REUSE_DISABLE=1` (escape hatch only: -27% tg) |
 | MoE output differs from stock at small batches | `GGML_CUDA_MMVF_PASCAL_LEGACY=1` (patch 05 off, via 50) |
+| Qwen4 draft acceptance differs from stock | `LLAMA_QWEN4_MTP_HNORM_FULL=1` (patch 51 off; changes the drafts, not the text) |
 
 ## 6. Updating to a newer upstream
 

@@ -248,6 +248,9 @@ UD-Q4_K_M production line (`-c 186368`, `-sm tensor`, q8_0 KV, ub 1024, MTP) and
   MiB free). The 64k needle is found.
 - Checkpoints (31, 37): Qwen4 6 reused / 22 created, as prev; 27B 3 / 21, as prev; 27B follow-ups (J4) 1.170
   against 1.174 s, 16/16. 0 errors in the 36 server logs.
+- Follow-up 2026-12-16 (plan item MTPA, 192 prompts instead of 7): the acceptance drop is real but about half as
+  large as q4client showed. Two thirds of it is #33778, which patch 51 undoes by default; #33702 has no effect. With 51
+  the Qwen4 production line is level with b12974 (section 51).
 
 ## Rebase onto 72a780e6a (b12974)
 
@@ -839,6 +842,7 @@ for the numbers). Same rules as the upstream set: one commit each, a kill switch
 | 48 | state-thp | host (common; Linux) | yes (every state buffer of 32 MiB or more: hybrid/recurrent checkpoints and prompt-cache entries; huge pages only while the kernel has free 2 MiB blocks, i.e. on the production line with `--load-mode dio`). Fresh checkpoint 105 -> 53 ms with MTP |
 | 49 | meta-scratch-data-only | host (meta backend, `-sm tensor`) | yes (bug fix for the gist: every graph-external memset/set/get of a compute tensor; it was a crash on Qwen4-35B-A3B with MTP, whose graph is larger than the free part of the pool) |
 | 50 | mmvf-pascal-knob | sm_60 (CUDA) | a kill switch only (`GGML_CUDA_MMVF_PASCAL_LEGACY=1` turns patch 05 off); the fifth switch of the stock-math set |
+| 51 | qwen4-mtp-hnorm | llama (arch `qwen4exp`, MTP head; every backend) | yes (Qwen4-35B-A3B with MTP: every draft step). Undoes upstream #33778 in the draft head: acceptance +0.013 to +0.019, decode +1.9 to +2.5%, same output text |
 
 ### 31 server-ckpt-adopt
 
@@ -1864,6 +1868,41 @@ added (the five-switch set), the branch equals stock in all 7 requests (text, pr
 identical output it is 14-20% faster than stock on MTP decode. `test-backend-ops -o MUL_MAT` passes 2845/2845 with
 and without the knob. Default behaviour is unchanged.
 
+### 51 qwen4-mtp-hnorm
+
+`src/models/qwen4exp.cpp`. Qwen4's MTP head normalizes the hidden state of the main model before it projects it
+(`nextn.hnorm`, an RMS norm over hc streams of n_embd values). Up to b12974 each stream had its own RMS. #33778
+(`0a069810e`, b13263) takes one RMS over the full hc*n_embd width, as vLLM and SGLang do. 51 goes back to one RMS per
+stream by default; `LLAMA_QWEN4_MTP_HNORM_FULL=1` (read once, at load) restores upstream. The norm takes its width from
+ne[0] of the weight, so the switch only picks the shape the weight is loaded with. Only the draft head changes.
+
+Why: the search for b13263's lower acceptance (plan item MTPA, 2026-12-16, `~/p100-opt/mtpa/REPORT.md`). 192 fixed
+prompts (wikitext, code, chat with and without thinking, 9k-16k long), up to 256 new tokens, on the production line,
+greedy and with the production sampling (temperature 1.0, seeded). 95% intervals from a bootstrap over prompts:
+
+| | greedy acceptance | greedy t/s | sampled acceptance | sampled t/s |
+|---|---:|---:|---:|---:|
+| `p100-b12974` (production) | 0.590 | 72.2 | 0.464 | 62.4 |
+| b13263 without 51 | 0.559 | 70.8 | 0.445 | 61.8 |
+| b13263 with 51 | 0.578 | 72.4 | 0.458 | 62.9 |
+
+- 51 against b13263 without it: the text is identical on 192/192 prompts in both modes, so this is the draft head alone.
+  Acceptance +0.019 [+0.012, +0.029] greedy (+0.013 without the 13 prompts that end in a loop), +0.013 [+0.010, +0.015]
+  sampled. Decode +2.5% [+1.6, +3.8] and +1.9% [+1.6, +2.3].
+- 51 against production (from the MTPA build, which drafts the same): t/s 1.005 and 1.010, acceptance -0.012
+  [-0.026, +0.002] and -0.006 [-0.019, +0.007]. Level, since all four intervals include no change. The rest of the gap
+  was not traced. It is largest on raw code at greedy (-0.042 without loops, interval below 0).
+- #33702 (`eh_proj` as one matmul) has no effect: acceptance -0.0006 [-0.0016, +0.0004] when undone.
+- Not understood: upstream reports better acceptance from #33778, measured on self-fed draft steps on another machine.
+  Acceptance per draft position was not recorded here. One quant (UD-Q4_K_M) was tested.
+
+Validation of the patch (krk-lab, `~/p100-opt/p51/`): 0 warnings; test-llama-archs 608 OK, 0 failures, with the switch
+off and on; `GDN_PROLOGUE` 10/10. The default equals the MTPA build with #33778 undone and the switch equals b13263
+without 51, each on 193/193 requests in both modes (text and draft counts). VRAM peak 15829 MiB per card, as without it.
+
+On a rebase: when upstream touches `nextn.hnorm`, or unsloth replaces the MTP head again, repeat the comparison with
+`LLAMA_QWEN4_MTP_HNORM_FULL=1` and drop 51 if upstream's norm accepts as many drafts.
+
 ### 19b pre-add-float4 (follow-up to 19)
 
 Folded into 19 on b12949 (the no-loop launch of the float4 pre-add sits in 46, the `RMS_NORM_LAUNCH` helper
@@ -2015,6 +2054,7 @@ list only its definition and the call inside `ggml_backend_meta_simple_tensor_en
 | `GGML_A16K_SHORTK_NB=N` (default 24), `GGML_A16K_PF=2` | 34 | width-1 block-count threshold for mode 2; force prefetch mode 2 |
 | `GGML_CUDA_MMVQ_MAX_COLS_SM60=8` | 35 | kill switch (per-type MMVQ column ceiling on GP100; 8 or 0 = upstream `ne11 <= 8`, values below 8 clamped) |
 | `GGML_CUDA_MMVF_PASCAL_LEGACY=1` | 50 (for 05) | kill switch for 05 (F32 `mmvf` up to 3 columns on Pascal, as upstream; 4-8 go to cuBLAS again). Part of the stock-math set since 2026-12-04 |
+| `LLAMA_QWEN4_MTP_HNORM_FULL=1` | 51 | kill switch (Qwen4's MTP hidden norm over the full hc*n_embd width, as upstream since #33778). Changes the drafts, not the text: set it to compare draft acceptance with stock |
 | `GGML_CUDA_MMVQ_COLS_CHUNK=N` (2-8, default 7), `GGML_CUDA_MMVQ_COLS_LOG=1` | 35 | target chunk width of the column split (floor N-1; 8 = fewest chunks); log the first 32 chunked calls |
 | `GGML_CUDA_FATTN_TILE_LEGACY=1` | 36 | kill switch (b10758 flash-attention tile kernels: old `(256, 256, 2)` entry, no GQA 6 packing) |
 | `GGML_CUDA_FATTN_LOG=1` | 36 | one stderr line per distinct flash-attention launch tuple (kernel kind, ncols1/ncols2, config, blocks per SM, parallel_blocks, grid) |
@@ -2172,6 +2212,8 @@ Qwen4-35B-A3B they did not (request 0 differed at byte 315) and five do (all 7 r
 set also needed `GGML_CUDA_DISABLE_FUSE_PRE_ADD=1`. For server runs with follow-up requests (a chat
 continued from a restored checkpoint) add `LLAMA_SERVER_CKPT_LEGACY=1`: patch 31 decodes the follow-up as
 one batch where upstream decodes several, which can change a near-tied token (b13263: request 3 of g2client).
+To compare the draft acceptance of Qwen4 as well, add `LLAMA_QWEN4_MTP_HNORM_FULL=1` (patch 51 changes the drafts,
+not the text).
 Stock `test-backend-ops -o MUL_MAT` aborts on sm_60 since b13263, also with the switches (rebase section). With the switches
 set the output is expected to be identical to the last token, not just similar, and any
 divergence is a bug; bisect at runtime with the kill switches above (start with `GGML_CUDA_DISABLE_FUSION=1` on both builds,
@@ -2723,3 +2765,8 @@ on `qwen35` that the kill switches above do not explain points here first.
   code. Upstream changed Qwen4's numerics and MTP acceptance (0.545 -> 0.515 on q4client), so the Qwen4
   production line is 2.0% slower than `p100-b12974` although a verify step is 1.8% faster; the 27B line is
   level. Production not switched.
+- 2026-12-16: plan item MTPA (Opus agent, `~/p100-opt/mtpa/REPORT.md`) and patch `p100x: 51-qwen4-mtp-hnorm`. On 192
+  prompts b13263 accepts fewer Qwen4 drafts than b12974 (greedy 0.559 against 0.590, production sampling 0.445 against
+  0.464). Two thirds of it is upstream #33778; #33702 has no effect. 51 undoes #33778 by default, with
+  `LLAMA_QWEN4_MTP_HNORM_FULL=1` as the kill switch: same text on 192/192 prompts, decode +2.5% greedy and +1.9%
+  sampled, level with b12974. Validated on krk-lab (`~/p100-opt/p51/`). Production not switched.
