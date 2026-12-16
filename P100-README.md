@@ -8,8 +8,8 @@ pp2048 472 vs 465 t/s at `-ub 2048`; Gemma 4 31B UD-Q4_K_XL tg 29.7 vs 19.0 t/s 
 production line 43-55 t/s (stock 30-41). b12974 brings Qwen4-35B-A3B support (#33626): brought up on
 2026-12-04 (section 3a), perplexity equal to stock, tg128 +2.2% and MTP chat 14-22% faster than stock with
 identical output. b13263 (2026-12-14) is level with b12974 on both production lines since patch 51
-(2026-12-16), which undoes an upstream change that cost Qwen4 about 2% of MTP decode; production stays on
-`p100-b12974` until switched. `p100-b12974` and `p100-b12949` are kept unchanged as fallbacks; b12949 cannot
+(2026-12-16), which undoes an upstream change that cost Qwen4 about 2% of MTP decode; production runs
+`p100-b13263` since 2026-12-16. `p100-b12974` and `p100-b12949` are kept unchanged as fallbacks; b12949 cannot
 load Qwen4.
 
 Docs: `P100-PATCHES.md` (what every patch does, knobs, rebase recipe, test checklist),
@@ -31,7 +31,7 @@ cmake --build build --config Release -j14
 ```
 
 Same flags as `~/llama-build.txt` plus an explicit Release. cmake 3.22 needs the explicit arch 60
-(no `native`). NCCL is required (`libnccl-dev` is installed). About 10-15 minutes at `-j14`.
+(no `native`). NCCL is required (`libnccl-dev` is installed). About 15-22 minutes at `-j14`.
 Fallback at any time: `mv build build-p100-b13263 && mv build-p100-b12974 build`.
 
 ## 2. Smoke test before serving (5 minutes)
@@ -45,7 +45,7 @@ GGML_A16K_CHECK=1 ./build/bin/llama-completion -m $M -p "Hello, who are you?" -n
     -ngl 99 -sm tensor -fa on -c 4096 --temp 0 -s 1
 ```
 
-Expected: tg64 about 33.3 t/s and pp512 about 263 t/s (validation bench of b12949 on 2026-12-03: tg128 33.6, pp512 263.0; the b12949 production build gave tg64 33.40 and pp512 263.05; b12974 is level with b12949), sensible text, and no `a16k_check:` line on stderr (that line means a
+Expected: tg64 about 33.3 t/s and pp512 about 263 t/s (validation bench of b12949 on 2026-12-03: tg128 33.6, pp512 263.0; the b12949 production build gave tg64 33.40 and pp512 263.05; b12974 is level with b12949; the b13263 production build gave tg64 33.24 and pp512 264.27), sensible text, and no `a16k_check:` line on stderr (that line means a
 non-finite matvec output). `llama-completion` needs `-c 4096` or it takes the 262k training context
 and runs out of memory. The pp512 number here is at `-ub 512` and is not the production pp figure.
 `NCCL_P2P_LEVEL=SYS` matters here: on 2026-10-06 the production build gave pp512 256.6 t/s with it and

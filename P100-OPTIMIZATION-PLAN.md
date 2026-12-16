@@ -44,7 +44,7 @@ MODEL_GEMMA=$M/models--unsloth--gemma-4-31B-it-GGUF/snapshots/c1ac76e99d5513b141
 MODEL_MOE=$M/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf  # 35.2 GB in 2 splits, the production MoE (MTP head updated 2026-12-10, item HFU); Qwen3.6-35B-A3B (07/08/09 live) was deleted 2026-12-10
 SERVER_FLAGS: router `llama serve --host 0.0.0.0 --port 8080 --models-dir /mnt/hdd/gguf --split-mode tensor --cache-ram 16384 --jinja --chat-template-file /mnt/hdd/gguf/chat_template.jinja --reasoning-format deepseek -ngl 99 -c 145000 --parallel 1 -fa on -b 2048 -ub 2048 --no-mmproj-offload -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --draft-p-min 0 --load-mode dio`
               started by ~/llama-serve.sh (as read 2026-10-15, edited by the user 2026-10-07; `--load-mode dio` added 2026-11-11 on the user's request for patch 48 (THP1), backup in ~/p100-opt/thp1/prod/; also sets LLAMA_CACHE=/mnt/hdd/gguf NCCL_P2P_LEVEL=SYS and the GPUS line above); the router child that ran on 2026-10-15 served MODEL_Q6 (the client picks the model from --models-dir). The 2026-09-03 line had -c 160000, F16 KV and --tools all
-              production binary: /home/krk/llama.cpp/build/bin/llama (branch `p100-b12212` since 2026-11-11, `p100-b11682` 2026-11-09 to 2026-11-11, `p100-b11436` 2026-10-06 to 2026-11-09; do not touch)
+              production binary: /home/krk/llama.cpp/build/bin/llama (branch `p100-b13263` since 2026-12-16, `p100-b12974` 2026-12-04 to 2026-12-16, `p100-b12949` 2026-12-03 to 2026-12-04, `p100-b12212` 2026-11-11 to 2026-12-03, `p100-b11682` 2026-11-09 to 2026-11-11, `p100-b11436` 2026-10-06 to 2026-11-09; do not touch)
 SUDO=no                                        # no clock/power/persistence/IOMMU changes possible; record and recommend only
 PROD_PAUSE=ask                                 # user 2026-09-03: production was not in use then and agents could stop it. Since 2026-10-15 it is in use again: GPU work needs the user's word that the GPUs are free, and a production process that appears is never stopped (the kvq8 scripts abort instead). No `llama-serve.sh` runs by agents
 NUMERICS=perplexity                            # user 2026-09-03: changes may alter low-order bits if llama-perplexity stays within 0.5% of stock and P100-PATCHES.md documents it
@@ -1802,8 +1802,10 @@ llama.cpp behavior on this hardware:
     0.564, the opposite sign. 192 prompts settled it (MTPA): -0.019 to -0.031. Use `~/p100-opt/mtpa/prompts.jsonl`
     with a bootstrap over prompts, and flag greedy outputs that loop: 13 of 192 did in each arm, and they widen
     the differences (#33778 in or out: 0.533 against 0.633 on them, 0.561 against 0.574 on the rest). Repeat
-    loads give identical text and draft counts, so one load per arm is enough for acceptance. When only the
-    draft head changes, the text is identical and the comparison is paired.
+    loads give identical text and draft counts, so one load per arm is enough for acceptance. That needs the
+    same request order: every 6th prompt of the set gave the same text, but 8 to 11 of 33 requests drafted 1 to
+    5 tokens differently (acceptance moved by 0.001; cause not traced). When only the draft head changes, the
+    text is identical and the comparison is paired.
 
 ## 6. Open questions for the user (answered 2026-09-03 where marked)
 
@@ -1901,8 +1903,8 @@ What the earlier measurements added, and still holds for every option:
   (harmless, a no-op here), stock governor and C-states, ASPM not applicable, no application clocks
   (boost already sits at 1328 MHz under load). Do not set compute mode EXCLUSIVE_PROCESS (router
   children).
-- Binary: the branch build. Production `/home/krk/llama.cpp` runs `p100-b12212` since 2026-11-11, with
-  patch 48 since 2026-11-11 13:01 and 19b since 2026-11-12 14:03 (1.45x stock tg); the previous `p100-b11682` binaries are kept in `build-p100-b11682` as the fallback.
+- Binary: the branch build. Production `/home/krk/llama.cpp` runs `p100-b13263` since 2026-12-16 (patches up
+  to 51); the previous `p100-b12974` binaries are kept in `build-p100-b12974` as the fallback.
 - `~/llama-serve.sh` carries option A including `NCCL_P2P_LEVEL=SYS`. `P100-README.md` is the quick
   start for rebuilding its binary from this branch.
 

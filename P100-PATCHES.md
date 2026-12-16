@@ -2769,4 +2769,11 @@ on `qwen35` that the kill switches above do not explain points here first.
   prompts b13263 accepts fewer Qwen4 drafts than b12974 (greedy 0.559 against 0.590, production sampling 0.445 against
   0.464). Two thirds of it is upstream #33778; #33702 has no effect. 51 undoes #33778 by default, with
   `LLAMA_QWEN4_MTP_HNORM_FULL=1` as the kill switch: same text on 192/192 prompts, decode +2.5% greedy and +1.9%
-  sampled, level with b12974. Validated on krk-lab (`~/p100-opt/p51/`). Production not switched.
+  sampled, level with b12974. Validated on krk-lab (`~/p100-opt/p51/`).
+- 2026-12-16: on the user's go, production `/home/krk/llama.cpp` switched to `p100-b13263` (56da0ba80, README step 1):
+  rebuild 22 min, 0 warnings, the b12974 binaries kept as `build-p100-b12974`. test-llama-archs 608 OK,
+  `GDN_PROLOGUE` 10/10. 27B Q4_K_M: pp512 264.27, tg64 33.24 t/s, 0 `a16k_check:` lines. The command of
+  `~/llama-serve.sh` on 127.0.0.1:18080, with the unchanged presets file: Qwen4 on every 6th MTPA prompt, text equal to
+  the patch 51 validation on 33/33 requests, greedy and sampled, 71.90 and 61.84 t/s, peak 15831 MiB per card. The
+  draft counts equal the test build's when that gets the same request order (33/33), not across orders (plan gotcha
+  52). 27B Q6_K q4client 7/7 equal to the b13263 validation in text and draft counts, 43.46 t/s. Not started serving.
