@@ -54,13 +54,16 @@ and runs out of memory. The pp512 number here is at `-ub 512` and is not the pro
 ## 3. Serve
 
 Since 2026-12-04 (user's request) `~/llama-serve.sh` passes `--models-preset /home/krk/llama-models.ini` and keeps
-only the flags shared by every model on its command line: `--split-mode tensor -ngl 99 --parallel 1 -fa on -b 2048
+only the flags shared by every model on its command line: `--split-mode tensor -ngl 99 -fa on -b 2048
 --jinja --reasoning-format deepseek --no-mmproj-offload --load-mode dio`. Command-line flags override the presets, so
 anything a model may change stays out of the script.
-- The INI's `[*]` section holds the old shared values: `-c 145000`, `--cache-ram 16384`, q8_0 KV, `-ub 2048`, and
-  `--lazy-mode off`.
+- The INI's `[*]` section holds the old shared values: `-c 145000`, `--cache-ram 16384`, q8_0 KV, `-ub 2048`,
+  `--lazy-mode off`, and since 2026-12-21 `parallel = 1`. `--parallel 1` was on the script's command line until then,
+  which made a per-model slot count impossible (old script: `~/llama-serve.sh.bak-2026-12-21`).
 - Model sections hold the rest. Qwen3.8-27B gets the chat-template file and MTP; Qwen4-35B-A3B gets section 3a's
-  values.
+  values; Muse Glimmer 1.5 gets section 3b's.
+- With `--parallel N`, `-c` is the total: each slot gets `c / N` (`n_ctx_slot` in the log). `--kv-unified` instead
+  shares one pool of `c` between the slots (section 3a, "Two slots").
 - MTP (`spec-type = draft-mtp`) only goes in sections of models with an MTP head (`blk.N.nextn.*`; on krk-lab
   Qwen3.8-27B and Qwen4-35B-A3B). On any other model the server fails to load ("failed to create MTP context").
 - Section names are the router's model names (`LLAMA_CACHE=/mnt/hdd/gguf llama-cli --cache-list`, e.g.
@@ -236,6 +239,97 @@ is picked up automatically. In `~/llama-models.ini` since 2026-12-04:
     2. `tool_choice` `"required"`, a named function, and `"none"` are broken in `common/parsers/qwen3-coder.cpp`. Use
        auto; leave `tools` out instead of `"none"`; send only the one tool instead of naming it.
     3. A value line that is exactly `</parameter>` cannot be passed (the format's delimiter; Qwen3.8 too).
+- Two slots (plan item PAR, 2026-12-21, `~/p100-opt/q4par/REPORT.md`; measured, NOT in the INI, the user decides):
+  - Maximum: `c = 204800` with `parallel = 2`, 2 x 102400. Both slots filled at once to 93-95k tokens with a needle at
+    10%: peak 15801 MiB per card (468 free; the 1-slot line has 430), both needles exact, follow-ups and a RAM-cache
+    restore OK, 0 errors, MemAvailable 12.0 GB at the lowest.
+  - Load memory per card: 1 x 186368 15549 MiB; 2 x 93184 15219; 2 x 106496 15657; 2 x 114688 15927 (~16.5 MiB per 1k
+    tokens of total context). MTP works with 2 slots under `-sm tensor`, same draft acceptance per request.
+  - `--kv-unified` (one pool of `c` shared by both slots, either slot can use all of it) at 186368: 15807 MiB after
+    load, 258 more than one slot, so about 170k with the same margin (estimate, not loaded). When the pool is full,
+    the server first moves idle slots to the RAM cache (`--cache-idle-slots`, default on); if both slots are active,
+    it halves the batch down to 1 and then fails both requests with "Context size has been exceeded." and clears
+    them (`server-context.cpp:4785-4831`). Not tested further.
+  - Without MTP (only `spec-type` and `draft-p-min` removed, `NOMTP=1` in the scripts): the MTP draft context (its own
+    KV for `c` tokens and its compute buffers) takes ~1380 MiB per card (1 x 186368: 14169 MiB after load against
+    15549), so the maximum grows to `c = 286720` with 1 slot or `c = 307200` with 2 slots (2 x 153600):
+    - 1 x 286720: filled to 263832 tokens (92%) at 333 t/s (13.3 min), needle exact, follow-ups and a RAM-cache
+      restore OK, peak 15645 MiB per card (624 free), MemAvailable 13.0 GB at the lowest, 0 errors. Decode at 264k
+      depth 20.9 t/s.
+    - 2 x 153600: both slots filled at once (141896 and 139103 tokens) in 9.6 min, ~485 t/s together (each slot is
+      only 140k deep, so this is faster than one 280k prompt), both needles exact, follow-ups and RAM-cache restore OK,
+      peak 15645 MiB (624 free), MemAvailable 12.1 GB at the lowest, 0 errors. Two decodes at once at 140k depth
+      ~17.7 t/s each.
+    - Load per card: 1 slot 186368 14169 MiB, 262144 15181, 286720 15505, 294912 15615 (13.4 MiB per 1k tokens);
+      2 slots 204800 14245, 262144 14953, 307200 15507, 315392 15609 (12.4 MiB per 1k). The fills peaked 140 MiB above
+      the after-load figure (the MTP line: ~290), so with the production margin (430 free) about 300k with 1 slot or
+      2 x 157k with 2 slots would fit: estimate, not filled.
+  - Speed, same binary and flags (`bench2.py`, temp 0, 512-token answers). MTP line at 1 x 186368 and 2 x 102400,
+    the line without MTP at its maxima 1 x 286720 and 2 x 153600:
+
+| | MTP, 1 slot | MTP, 2 slots | no MTP, 1 slot | no MTP, 2 slots |
+|---|---|---|---|---|
+| longest conversation (verified) | 186368 | 102400 | 286720 | 153600 |
+| decode, one request at a time (4 prompts) | 69.2 t/s | 69.6 t/s | 44.4 t/s | 46.1 t/s |
+| decode at 32k depth, one request | 61.9 t/s | 62.1 t/s | 43.4 t/s | 44.5 t/s |
+| 32k prompt, alone | 805 t/s | 802 t/s | 885 t/s | 884 t/s |
+| two decodes at once | - | 48.5 t/s per stream, 84.7 total (x1.22) | - | 44.1 t/s per stream, 84.2 total (x1.83) |
+| two decodes at 32k depth at once | - | 40.4 t/s per stream, 69.1 total (x1.12) | - | 35.1 t/s per stream, 64.1 total (x1.44) |
+| two 32k prompts at once | - | 795 t/s total (no gain; mostly one after the other) | - | 876 t/s total (no gain) |
+| decode while the other slot reads a 32k prompt | - | 10.5 t/s over 512 tokens (1-3 t/s while the prompt runs) | - | 10.8 t/s over 512 tokens |
+
+  - So a second slot costs nothing when it is idle, and two concurrent streams give only 12-22% more in total with
+    MTP: each MTP verify already batches 4 tokens, and 2 x 4 tokens read more experts (draft acceptance 0.494 against
+    0.514). Without MTP the Q4P batched-bench gave x1.94 at 2 streams. Prompts do not gain at all: prompt processing
+    already fills the GPUs. While one slot reads a long prompt, the other slot's decode almost stops.
+  - Without MTP, two streams give x1.83 in total (x1.44 at 32k depth), but they only reach the MTP line's total (84 t/s)
+    and one stream is 35% slower. Prompts are ~10% faster without MTP (the MTP head also reads every prompt). So MTP
+    off buys context (+54% with 1 slot, +50% per slot with 2), not speed.
+
+## 3b. Muse Glimmer 1.5 30B (UD-Q4_K_XL), text only, 2026-12-21
+
+Plan item MGL (`~/p100-opt/mgl/` on krk-lab). The user downloaded `unsloth/Muse-Glimmer-1.5-30B-GGUF:Q4_K_XL`
+(snapshot 3fd47b68): a 28B dense model, 15.7 GB, arch `muse-glimmer`, tokenizer `inkling2`, 52 layers, of which 13
+(every 4th) use full attention and 39 a 2048-token sliding window, 2 KV heads of 128, trained context 1M. The
+snapshot also has a 1.7 GB mmproj (vision). In `~/llama-models.ini` since 2026-12-21:
+
+```
+[unsloth/Muse-Glimmer-1.5-30B-GGUF:Q4_K_XL]
+mmproj-auto = 0
+c = 786432
+parallel = 3
+```
+
+- Why `mmproj-auto = 0`: the router loads the snapshot's mmproj by itself, and its projector type
+  `muse-glimmer-1.5` does not exist on b13263 (only Glimmer 1.0's `muse-glimmer`). The child exits with
+  `unknown projector type: muse-glimmer-1.5`. The text model is fine.
+  - Upstream added it in #35153 (b4db4ebf8, tag b13489), with fixes #35170 (b13509) and #35195 (b13514, BF16
+    accumulation in the vision graph; not tried on Pascal).
+  - The commits do not cherry-pick onto b13263: 6 earlier upstream mtmd commits are missing, so `mtmd-model.cpp`
+    and `mtmd-subcontext.cpp` conflict. No P100 patch touches `tools/mtmd`.
+  - Vision comes with the next rebase (b13514 or later). Then remove `mmproj-auto = 0`.
+- No MTP: the GGUF has no MTP tensors (731 = 52 x 14 + 3) and llama.cpp has no MTP for this arch (master too). unsloth
+  ships a DFlash drafter (`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, 1.9 GB); the branch has `--spec-type
+  draft-dflash`, but it is not tried with this target, `-sm tensor` or Pascal, and not downloaded.
+- Memory per card after load and a short request (production flags, q8_0 KV; no deep fill):
+
+| slots x context | ub 2048 | ub 1024 | ub 512 |
+|---|---|---|---|
+| 1 x 145k | 9.3 GB | | |
+| 1 x 256k / 512k / 768k | 10.3 / 12.3 / 14.5 GB | 1 x 768k: 12.8 GB | |
+| 1 x 1M | out of memory | 14.4 GB (14.5 after a 34k prompt) | 13.3 GB |
+| 2 x 256k | 11.3 GB | | |
+| 3 x 256k (production) | 12.5 GB | 11.8 GB | |
+
+  The slots cost less than one large context because each slot's KQ mask spans only its own `c / N`.
+- Speed: one stream decodes 39 t/s at depth 0 and 32.9 t/s at 34k; a 34k prompt at 388 t/s (1 x 1M, ub 1024).
+  Three requests at once: 21-28 t/s per stream, 67-75 t/s in total, against 38 t/s one after the other.
+  Concurrent temp-0 texts read fine but differ from the one-at-a-time texts after 600-1800 characters (batch
+  numerics, run to run). Through the router: 3 x 262144 slots, 3 concurrent requests answered correctly.
+- With `--parallel` above 1 each load logs `gguf_init_from_file: failed to open GGUF file ''`: the server's
+  encoder-decoder probe reads the `-hf` model path before it is resolved. Harmless, fixed upstream by #34879 (after
+  b13263).
+- Open: the new model checklist (section 4) has not been run for this model.
 
 ## 4. New model checklist
 

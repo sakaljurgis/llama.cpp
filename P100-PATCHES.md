@@ -2777,3 +2777,17 @@ on `qwen35` that the kill switches above do not explain points here first.
   the patch 51 validation on 33/33 requests, greedy and sampled, 71.90 and 61.84 t/s, peak 15831 MiB per card. The
   draft counts equal the test build's when that gets the same request order (33/33), not across orders (plan gotcha
   52). 27B Q6_K q4client 7/7 equal to the b13263 validation in text and draft counts, 43.46 t/s. Not started serving.
+- 2026-12-21: plan item MGL, on the user's request (`~/p100-opt/mgl/REPORT.md`, README section 3b). The user's new
+  Muse Glimmer 1.5 30B UD-Q4_K_XL failed to load: the router auto-loads its mmproj, and projector type
+  `muse-glimmer-1.5` needs upstream #35153 (b13489). Text only for now. With the user's OK, `~/llama-models.ini` got a
+  Muse Glimmer section (`mmproj-auto = 0`, `c = 786432`, `parallel = 3`) and `[*] parallel = 1`, and `--parallel 1` left
+  `~/llama-serve.sh` (backups `.bak-2026-12-21` of both, the INI one from before the first change). Checked with the
+  script's command on 127.0.0.1:18080: every other model keeps its merged arguments and 1 slot; Muse Glimmer loads
+  with 3 x 262144 slots and answers 3 concurrent requests, 12.5 GB per card.
+- 2026-12-21: plan item PAR, on the user's request (`~/p100-opt/q4par/REPORT.md`, README section 3a "Two slots"). Qwen4
+  with `--parallel 2` on the production binaries: `-c 204800` verified with both slots filled to 93-95k (peak 15801 MiB
+  per card, needles exact); one request at a time is as fast as with one slot, two concurrent decodes give x1.22 in
+  total (x1.12 at 32k depth), prompts gain nothing. Not put in the INI.
+  Without MTP the maximum is `-c 286720` with 1 slot or `-c 307200` with 2 slots (fills 264k and 2 x 140k: needles
+  exact, peak 15645 MiB per card); decode alone 44-46 t/s, two at once x1.83 in total (84.2 t/s, the same as with
+  MTP), prompts 10% faster. Not put in the INI.
