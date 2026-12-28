@@ -1289,6 +1289,16 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     common_fit_apply(params, mparams, cparams);
 
+    // DFlash-family drafts take top-k over the logits of the shared target head, so -sm tensor must not split that head by vocab.
+    // Set only when unset, so LLAMA_SM_TENSOR_MIRROR_OUTPUT=0 turns it off.
+    const bool spec_dflash = params.speculative.has_dft() && std::any_of(params.speculative.types.begin(), params.speculative.types.end(), [](common_speculative_type t) {
+        return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+               t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 || t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+    });
+    if (spec_dflash && mparams.split_mode == LLAMA_SPLIT_MODE_TENSOR && common_get_env("LLAMA_SM_TENSOR_MIRROR_OUTPUT").empty()) {
+        common_set_env("LLAMA_SM_TENSOR_MIRROR_OUTPUT", "1");
+    }
+
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {
         return;

@@ -733,7 +733,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
         // output
         if (std::regex_match(tensor_name, pattern_output_weight)) {
-            if (is_dsv4) {
+            // DFlash2 drafts that share the target head take top-k over all logits, so every device needs the whole vocab
+            static const char * mirror_env    = getenv("LLAMA_SM_TENSOR_MIRROR_OUTPUT");
+            static const bool   mirror_output = mirror_env != nullptr && atoi(mirror_env) != 0;
+            if (is_dsv4 || mirror_output) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
