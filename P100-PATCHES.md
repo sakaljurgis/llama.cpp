@@ -843,6 +843,7 @@ for the numbers). Same rules as the upstream set: one commit each, a kill switch
 | 49 | meta-scratch-data-only | host (meta backend, `-sm tensor`) | yes (bug fix for the gist: every graph-external memset/set/get of a compute tensor; it was a crash on Qwen4-35B-A3B with MTP, whose graph is larger than the free part of the pool) |
 | 50 | mmvf-pascal-knob | sm_60 (CUDA) | a kill switch only (`GGML_CUDA_MMVF_PASCAL_LEGACY=1` turns patch 05 off); the fifth switch of the stock-math set |
 | 51 | qwen4-mtp-hnorm | llama (arch `qwen4exp`, MTP head; every backend) | yes (Qwen4-35B-A3B with MTP: every draft step). Undoes upstream #33778 in the draft head: acceptance +0.013 to +0.019, decode +1.9 to +2.5%, same output text |
+| 52 | dflash-sm-tensor-head | llama (meta split of `output.weight`) + common | only with a DFlash-family draft under `-sm tensor` (Muse Glimmer 1.5 since 2026-12-28): the target head is mirrored instead of split by vocab, else the draft aborts at load. Off for every other model |
 
 ### 31 server-ckpt-adopt
 
@@ -1903,6 +1904,35 @@ without 51, each on 193/193 requests in both modes (text and draft counts). VRAM
 On a rebase: when upstream touches `nextn.hnorm`, or unsloth replaces the MTP head again, repeat the comparison with
 `LLAMA_QWEN4_MTP_HNORM_FULL=1` and drop 51 if upstream's norm accepts as many drafts.
 
+### 52 dflash-sm-tensor-head
+
+`src/llama-model.cpp`, `common/common.cpp`. A DFlash2 draft (DFlash + candidate selector) has no LM head of its own:
+it uses the target's `output.weight` through `ctx_other` and runs `ggml_top_k` over the logits in its graph
+(`src/models/dflash2.cpp`). Under `-sm tensor` the meta split gives `output.weight` axis 1, so the logits are split by
+vocab (2 x 101024 rows for Muse Glimmer) and `GGML_OP_TOP_K`, a per-row op, aborts in `handle_per_row`:
+`GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_0)`, at load, in the server's `common_context_can_seq_rm`
+probe of the draft context. Upstream: issue #27833 (closed as stale), draft PR #27858 (selector on the CPU,
+unmerged); master b13743 still aborts. `LLAMA_DFLASH_DEV=0` and `-devd CUDA0` do not avoid it, and `-sm layer` hits
+gotcha 54 on this model.
+
+52 mirrors `output.weight` when `LLAMA_SM_TENSOR_MIRROR_OUTPUT` is set to a non-zero value (read once, at load), as
+upstream already does for DeepSeek-V4's DSpark draft (`bf0a29cc1`). `common_init_result` sets it before the target
+loads when a draft model, a DFlash-family spec type (`draft-dflash`, `-dflash2`, `-dspark`, `-lilicorr`) and
+`-sm tensor` are given, and only when the variable is unset, so `=0` turns it off. In router mode each model is
+its own process, so only the model with the draft pays for it.
+
+Cost on Muse Glimmer 1.5 30B UD-Q4_K_XL (plan item DFL, `~/p100-opt/dfl/REPORT.md`): +361 MiB per card, decode 39.11
+-> 37.84 t/s (-3.2%) without a draft, same text on 8/8 greedy prompts. With unsloth's DFlash2 drafter (Q4_K_M,
+n_max 3) decode is 51.8 t/s instead of 39.1, 48.6 instead of 32.9 at 30k depth (README section 3b).
+
+Validation: CPU-only builds of `libllama` / `libllama-common` with 0 warnings, loaded into the production binaries via
+`LD_LIBRARY_PATH`; then the production rebuild (8ac874af8): 0 warnings, test-llama-archs 608 OK, 0 failures. Muse
+Glimmer without a draft loads with exactly the production memory (12349 MiB per card at 3 x 262144), so the trigger
+stays off; the router with the INI loads Qwen4 (`draft-mtp`) unchanged.
+
+On a rebase: drop 52 when upstream handles a vocab-split head in DFlash2 (selector on the CPU or a gather in the meta
+backend), and check that `output.weight` still matches `pattern_output_weight`.
+
 ### 19b pre-add-float4 (follow-up to 19)
 
 Folded into 19 on b12949 (the no-loop launch of the float4 pre-add sits in 46, the `RMS_NORM_LAUNCH` helper
@@ -2055,6 +2085,7 @@ list only its definition and the call inside `ggml_backend_meta_simple_tensor_en
 | `GGML_CUDA_MMVQ_MAX_COLS_SM60=8` | 35 | kill switch (per-type MMVQ column ceiling on GP100; 8 or 0 = upstream `ne11 <= 8`, values below 8 clamped) |
 | `GGML_CUDA_MMVF_PASCAL_LEGACY=1` | 50 (for 05) | kill switch for 05 (F32 `mmvf` up to 3 columns on Pascal, as upstream; 4-8 go to cuBLAS again). Part of the stock-math set since 2026-12-04 |
 | `LLAMA_QWEN4_MTP_HNORM_FULL=1` | 51 | kill switch (Qwen4's MTP hidden norm over the full hc*n_embd width, as upstream since #33778). Changes the drafts, not the text: set it to compare draft acceptance with stock |
+| `LLAMA_SM_TENSOR_MIRROR_OUTPUT=0|1` | 52 | 1 = `output.weight` mirrored on every device under `-sm tensor` (DFlash2 drafts need it); common sets 1 when a DFlash-family draft runs with `-sm tensor` and the variable is unset, 0 = kill switch |
 | `GGML_CUDA_MMVQ_COLS_CHUNK=N` (2-8, default 7), `GGML_CUDA_MMVQ_COLS_LOG=1` | 35 | target chunk width of the column split (floor N-1; 8 = fewest chunks); log the first 32 chunked calls |
 | `GGML_CUDA_FATTN_TILE_LEGACY=1` | 36 | kill switch (b10758 flash-attention tile kernels: old `(256, 256, 2)` entry, no GQA 6 packing) |
 | `GGML_CUDA_FATTN_LOG=1` | 36 | one stderr line per distinct flash-attention launch tuple (kernel kind, ncols1/ncols2, config, blocks per SM, parallel_blocks, grid) |
@@ -2791,3 +2822,18 @@ on `qwen35` that the kill switches above do not explain points here first.
   Without MTP the maximum is `-c 286720` with 1 slot or `-c 307200` with 2 slots (fills 264k and 2 x 140k: needles
   exact, peak 15645 MiB per card); decode alone 44-46 t/s, two at once x1.83 in total (84.2 t/s, the same as with
   MTP), prompts 10% faster. Not put in the INI.
+- 2026-12-28: plan item DFL, on the user's request (`~/p100-opt/dfl/REPORT.md`, README section 3b) and patch
+  `p100x: 52-dflash-sm-tensor-head` (8ac874af8). unsloth's DFlash2 drafter for Muse Glimmer 1.5 (Q4_K_M from the repo
+  root, Q8_0 from `dflash/`, sha256 checked) aborted at load under `-sm tensor`: the draft's `ggml_top_k` over the
+  target's vocab-split LM head (plan gotcha 53). 52 mirrors the head when a DFlash-family draft runs with `-sm
+  tensor`. Measured with CPU-only `libllama` / `libllama-common` builds on the production binaries: n_max 3 is the
+  fastest, one stream 39.1 -> 51.8 t/s, 32.9 -> 48.6 t/s at 30k depth, 3 concurrent requests -21% in total. `-sm layer`
+  aborts for this model with or without a draft (gotcha 54, upstream `f8de65784`). With the user's OK: pushed, production
+  `/home/krk/llama.cpp` fast-forwarded to 8ac874af8 and rebuilt incrementally (30 s, 0 warnings, old `libllama` /
+  `libllama-common` kept in `~/p100-opt/dfl/prod-libs-56da0ba80/`), test-llama-archs 608 OK. `~/llama-models.ini` (backup
+  `.bak-2026-12-28`): Muse Glimmer now one slot of 786432 at ub 1024 with the drafter (`spec-type = draft-dflash`,
+  `spec-draft-n-max = 3`, `spec-draft-n-ubatch = 512`). The script's command on 127.0.0.1:18080: Muse loads 1 x 786432
+  with DFlash2 (55.9 t/s on a code prompt, 15.5 GB per card), Qwen4 unchanged (`draft-mtp`, 82.3 t/s, 15.6 GB), every
+  other model keeps its arguments. The production Muse line with a 324789-token prompt: 172 t/s over the prompt (31
+  min), then 35.5 t/s at that depth (acceptance 0.74), peak 15583 MiB per card. The mmproj Q8_0 that the drafter download pulled in was deleted.
+  Not started serving.

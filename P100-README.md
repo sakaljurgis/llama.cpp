@@ -286,18 +286,24 @@ is picked up automatically. In `~/llama-models.ini` since 2026-12-04:
     and one stream is 35% slower. Prompts are ~10% faster without MTP (the MTP head also reads every prompt). So MTP
     off buys context (+54% with 1 slot, +50% per slot with 2), not speed.
 
-## 3b. Muse Glimmer 1.5 30B (UD-Q4_K_XL), text only, 2026-12-21
+## 3b. Muse Glimmer 1.5 30B (UD-Q4_K_XL), text only, 2026-12-21; DFlash drafter 2026-12-28
 
-Plan item MGL (`~/p100-opt/mgl/` on krk-lab). The user downloaded `unsloth/Muse-Glimmer-1.5-30B-GGUF:Q4_K_XL`
-(snapshot 3fd47b68): a 28B dense model, 15.7 GB, arch `muse-glimmer`, tokenizer `inkling2`, 52 layers, of which 13
-(every 4th) use full attention and 39 a 2048-token sliding window, 2 KV heads of 128, trained context 1M. The
-snapshot also has a 1.7 GB mmproj (vision). In `~/llama-models.ini` since 2026-12-21:
+Plan items MGL (`~/p100-opt/mgl/` on krk-lab) and DFL (`~/p100-opt/dfl/`). The user downloaded
+`unsloth/Muse-Glimmer-1.5-30B-GGUF:Q4_K_XL` (snapshot 3fd47b68): a 28B dense model, 15.7 GB, arch `muse-glimmer`,
+tokenizer `inkling2`, 52 layers, of which 13 (every 4th) use full attention and 39 a 2048-token sliding window, 2 KV
+heads of 128, trained context 1M. The snapshot also has a 1.7 GB mmproj (vision) and unsloth's DFlash drafter. In
+`~/llama-models.ini` since 2026-12-28 (one slot, tuned for speed on the user's request; 3 x 256k without the drafter
+from 2026-12-21):
 
 ```
 [unsloth/Muse-Glimmer-1.5-30B-GGUF:Q4_K_XL]
 mmproj-auto = 0
 c = 786432
-parallel = 3
+parallel = 1
+ubatch-size = 1024
+spec-type = draft-dflash
+spec-draft-n-max = 3
+spec-draft-n-ubatch = 512
 ```
 
 - Why `mmproj-auto = 0`: the router loads the snapshot's mmproj by itself, and its projector type
@@ -308,9 +314,30 @@ parallel = 3
   - The commits do not cherry-pick onto b13263: 6 earlier upstream mtmd commits are missing, so `mtmd-model.cpp`
     and `mtmd-subcontext.cpp` conflict. No P100 patch touches `tools/mtmd`.
   - Vision comes with the next rebase (b13514 or later). Then remove `mmproj-auto = 0`.
-- No MTP: the GGUF has no MTP tensors (731 = 52 x 14 + 3) and llama.cpp has no MTP for this arch (master too). unsloth
-  ships a DFlash drafter (`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, 1.9 GB); the branch has `--spec-type
-  draft-dflash`, but it is not tried with this target, `-sm tensor` or Pascal, and not downloaded.
+- No MTP: the GGUF has no MTP tensors (731 = 52 x 14 + 3) and llama.cpp has no MTP for this arch (master too).
+- DFlash drafter (DFL, 2026-12-28): `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1.9 GB, repo root; `llama download -hf
+  unsloth/Muse-Glimmer-1.5-30B-GGUF:Q4_K_XL --dflash` gets it, and `-hf` with `spec-type = draft-dflash` finds it in
+  the cache). It is a DFlash2 draft: 2.8B, 5 layers, block 16, 2048-token window, reads target layers 2, 14, 26, 38,
+  50, and uses the target's embeddings and LM head. The Q8_0 in `dflash/` is downloaded too but slower (50.95 against
+  52.15 t/s, same acceptance).
+  - Needs patch 52: under `-sm tensor` the draft aborts at load otherwise (plan gotcha 53). 52 keeps the LM head whole
+    on both cards when a DFlash draft runs with `-sm tensor`: +361 MiB per card, -3.2% decode by itself.
+  - `-sm layer` is no way around it: Muse aborts there even without a draft (plan gotcha 54, fixed upstream).
+  - Decode (greedy, 8 prompts x 768 tokens, one slot): 39.1 t/s without the drafter; n_max 2 / 3 / 4 / 5 / 7 / 15 =
+    48.6 / 52.2 / 50.4 / 50.4 / 39.9 / 23.4 t/s (acceptance 0.72 / 0.63 / 0.55 / 0.49 / 0.40 / 0.22). A verify of 8
+    rows costs much more on the P100, so n_max 3 it is. Sampled: 47.9 against 39.1 t/s. `--spec-draft-p-min 0.5`
+    does not help (45.5 t/s at n_max 5).
+  - One slot of 768k, at 30k depth: prompt 371 t/s and decode 49.0 t/s (33.4 without the drafter, prompt 394). A
+    324789-token prompt: 172 t/s over the whole prompt (31 min), then decode 35.5 t/s at that depth, peak 15.6 GB per
+    card, as at 30k (no needle test).
+  - Several slots: one request at a time gains as above, but 3 concurrent requests total 56.2 t/s against 71.5 without
+    the drafter (-21%), and 2 x 384k at ub 2048 peaks at 16.0 GB per card. There is no switch that stops drafting
+    while other slots are busy.
+  - The text at temperature 0 differs from the text without the drafter after 176-2038 characters (the verify of
+    several rows rounds differently from a single row), the answers checked were right.
+  - `--spec-draft-n-ubatch 512` cuts the draft's compute buffer from 1861 to 465 MiB per card at no cost (1024: 355
+    against 360 t/s prompt). `LLAMA_DFLASH_DEV=0` (host copies of the target features) saves 260 MiB per card and
+    decodes the same, but long prompts are 3% slower (360 against 371 t/s); the default stays.
 - Memory per card after load and a short request (production flags, q8_0 KV; no deep fill):
 
 | slots x context | ub 2048 | ub 1024 | ub 512 |
@@ -319,9 +346,14 @@ parallel = 3
 | 1 x 256k / 512k / 768k | 10.3 / 12.3 / 14.5 GB | 1 x 768k: 12.8 GB | |
 | 1 x 1M | out of memory | 14.4 GB (14.5 after a 34k prompt) | 13.3 GB |
 | 2 x 256k | 11.3 GB | | |
-| 3 x 256k (production) | 12.5 GB | 11.8 GB | |
+| 3 x 256k (production until 2026-12-28) | 12.5 GB | 11.8 GB | |
+| with the DFlash drafter: 1 x 768k (production) | out of memory | 15.0 GB, 15.6 GB peak at 30k | |
+| with the DFlash drafter: 1 x 1M | | out of memory | 15.2 GB with `LLAMA_DFLASH_DEV=0`, prompt 208 t/s at 30k |
+| with the DFlash drafter: 2 x 384k / 3 x 256k | 15.2 / 14.7 GB, peak 16.0 / 15.5 | 2 x 384k: 14.2 GB, peak 14.9 | |
 
   The slots cost less than one large context because each slot's KQ mask spans only its own `c / N`.
+  The drafter adds about 2.3 GB per card (1 x 768k: 12.6 -> 15.0 GB): its weights 1.16 GB, its compute buffer
+  0.47 GB (draft ubatch 512), the mirrored LM head 0.36 GB, the target feature buffer 0.26 GB, its KV 0.03 GB.
 - Speed: one stream decodes 39 t/s at depth 0 and 32.9 t/s at 34k; a 34k prompt at 388 t/s (1 x 1M, ub 1024).
   Three requests at once: 21-28 t/s per stream, 67-75 t/s in total, against 38 t/s one after the other.
   Concurrent temp-0 texts read fine but differ from the one-at-a-time texts after 600-1800 characters (batch
@@ -357,6 +389,7 @@ anything looks off, serve with that variable set (costs ~8% tg) and note it.
 | the meta-backend assert returns | `LLAMA_GRAPH_REUSE_DISABLE=1` (escape hatch only: -27% tg) |
 | MoE output differs from stock at small batches | `GGML_CUDA_MMVF_PASCAL_LEGACY=1` (patch 05 off, via 50) |
 | Qwen4 draft acceptance differs from stock | `LLAMA_QWEN4_MTP_HNORM_FULL=1` (patch 51 off; changes the drafts, not the text) |
+| a DFlash draft model costs too much memory under `-sm tensor` | `LLAMA_SM_TENSOR_MIRROR_OUTPUT=0` turns patch 52 off, but DFlash2 drafts then abort at load (plan gotcha 53) |
 
 ## 6. Updating to a newer upstream
 
